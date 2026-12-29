@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Admin – PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/history.js"></script>
+</head>
+<body data-admin>
+  <nav aria-label="Main">
+    <a href="/">Check files</a>
+    <a href="/history">History</a>
+    <a href="/admin" aria-current="page">Admin</a>
+  </nav>
+  <main>
+    <h1 id="title" tabindex="-1">Manage scans</h1>
+    <p class="lead">Delete results from the history. This can’t be undone.</p>
+    <button type="button" id="delete-all" class="quiet danger" hidden>Delete all scans</button>
+    <p id="status" role="status">Loading…</p>
+    <div id="table" class="table-wrap" hidden>
+      <table>
+        <thead>
+          <tr><th scope="col">File</th><th scope="col">Scanned</th><th scope="col">Result</th><th scope="col">Standard</th><th scope="col">Action</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <button type="button" id="more" class="quiet" hidden>Show older scans</button>
+    <dialog id="confirm" aria-labelledby="confirm-text">
+      <p id="confirm-text"></p>
+      <div class="actions">
+        <button type="button" id="confirm-no" class="quiet">Cancel</button>
+        <button type="button" id="confirm-yes" class="quiet danger">Delete</button>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>

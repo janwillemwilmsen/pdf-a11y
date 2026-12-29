@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>History – PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/history.js"></script>
+</head>
+<body>
+  <nav aria-label="Main">
+    <a href="/">Check files</a>
+    <a href="/history" aria-current="page">History</a>
+    <a href="/admin">Admin</a>
+  </nav>
+  <main>
+    <h1>History</h1>
+    <p class="lead">Results of earlier scans, newest first. Only the results are kept, not the PDF files.</p>
+    <p id="status" role="status">Loading…</p>
+    <div id="table" class="table-wrap" hidden>
+      <table>
+        <thead>
+          <tr><th scope="col">File</th><th scope="col">Scanned</th><th scope="col">Result</th><th scope="col">Standard</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <button type="button" id="more" class="quiet" hidden>Show older scans</button>
+  </main>
+</body>
+</html>

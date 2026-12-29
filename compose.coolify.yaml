@@ -1,0 +1,41 @@
+# For Coolify; see "Deploy on Coolify" in README.md. Use compose.yaml on your own computer.
+# Coolify supplies the network, so no custom networks or published ports here.
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    expose: ["3000"]
+    environment:
+      VERAPDF_URL: http://verapdf:8080
+      AUTH_USER: ${AUTH_USER:?}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?}
+      ADMIN_USER: ${ADMIN_USER:?}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      MAX_FILE_MB: ${MAX_FILE_MB:-100}
+      CONCURRENCY: ${CONCURRENCY:-2}
+    volumes:
+      - scans:/data
+    depends_on:
+      verapdf:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  verapdf:
+    build: ./verapdf
+    restart: unless-stopped
+    environment:
+      VERAPDF_MAX_FILE_SIZE: ${MAX_FILE_MB:-100}
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/api/profiles/ids"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    mem_limit: 2g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  scans:

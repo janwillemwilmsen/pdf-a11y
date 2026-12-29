@@ -1,0 +1,12 @@
+{
+  "name": "pdf-a11y",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Drag-and-drop PDF accessibility checker, powered by veraPDF",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "test": "node --test"
+  }
+}

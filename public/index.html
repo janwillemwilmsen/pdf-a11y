@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <nav aria-label="Main">
+    <a href="/" aria-current="page">Check files</a>
+    <a href="/history">History</a>
+    <a href="/admin">Admin</a>
+  </nav>
+  <main>
+    <h1>PDF accessibility checker</h1>
+    <p class="lead">Check PDF files against the PDF/UA accessibility standard. Files are checked by your own veraPDF server and aren’t saved; the results are kept in the history.</p>
+
+    <div class="field">
+      <label for="profile">Standard</label>
+      <select id="profile">
+        <option value="ua1">PDF/UA-1: most PDFs</option>
+        <option value="ua2">PDF/UA-2: PDF 2.0 files only</option>
+        <option value="wt1a">WTPDF 1.0 Accessibility: PDF 2.0 files only</option>
+      </select>
+    </div>
+
+    <div id="drop" class="drop">
+      <p>Drop PDF files here, or</p>
+      <input type="file" id="files" class="visually-hidden" accept="application/pdf,.pdf" multiple aria-describedby="limit">
+      <label for="files" class="button">Choose PDF files</label>
+      <p id="limit" class="muted">Up to 100 MB per file</p>
+    </div>
+
+    <form id="url-form" class="field url" novalidate>
+      <label for="url">Or check a PDF on the web</label>
+      <div class="url-row">
+        <input type="url" id="url" placeholder="https://example.com/report.pdf" autocomplete="off" aria-describedby="url-error">
+        <button type="submit" class="quiet">Check URL</button>
+      </div>
+      <p id="url-error" class="error"></p>
+    </form>
+
+    <p id="status" class="visually-hidden" role="status"></p>
+
+    <section id="results" aria-labelledby="results-title" hidden>
+      <div class="results-head">
+        <h2 id="results-title">Results</h2>
+        <button type="button" id="clear" class="quiet">Clear results</button>
+      </div>
+      <p class="note">Software can’t judge everything. Even when a file passes, a person should check that alternative text is meaningful, the reading order is logical and colour contrast is sufficient.</p>
+      <div id="list"></div>
+    </section>
+  </main>
+</body>
+</html>
