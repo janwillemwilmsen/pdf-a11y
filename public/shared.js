@@ -108,16 +108,24 @@ function languageName(code) {
   try { return new Intl.DisplayNames('en', { type: 'language' }).of(code); } catch { return code; }
 }
 
+export function languageSelect(current) {
+  const codes = new Set([current ?? '', 'nl', 'en', 'de', 'fr', 'es', 'it', 'pt', 'pl', 'tr', 'ar', 'uk']);
+  const select = el('select');
+  select.append(...[...codes].map((code) => el('option', { value: code, textContent: code ? languageName(code) : 'Choose a language' })));
+  return select;
+}
+
 function changesOf({ title, lang, changes }) {
-  return [
+  const all = [
     title.changed && `Title set to “${title.value}”`,
     lang.changed && `Language set to ${languageName(lang.value)}`,
     ...changes,
   ].filter(Boolean);
+  return all.length ? all : ['Nothing could be fixed automatically. Use Review and fix to do it yourself.'];
 }
 
 // Runs a slow action from a button: one at a time, with progress and errors in `message`.
-async function runAction(button, message, busy, action) {
+export async function runAction(button, message, busy, action) {
   if (button.getAttribute('aria-disabled') === 'true') return;
   button.setAttribute('aria-disabled', 'true'); // unlike `disabled`, this keeps the focus
   message.className = 'action-status';
@@ -137,6 +145,9 @@ function renderRepair(report, level, message, onNew) {
   const { before } = repair;
   const heading = (textContent) => el(`h${level + 1}`, { textContent });
   const review = [...repair.warnings];
+  if (repair.imagesWithout) {
+    review.push(`${plural(repair.imagesWithout, 'image still needs', 'images still need')} a description, or should be marked as decoration.`);
+  }
   if (report.issues.some((issue) => issue.id === '5-1')) {
     review.push('The PDF doesn’t claim to be PDF/UA. That is left out on purpose: add it only after a person has checked the file.');
   }
@@ -155,9 +166,8 @@ function renderRepair(report, level, message, onNew) {
   if (!report.hasPdf) return section;
 
   const titleField = el('input', { type: 'text', id: `title-${report.id}`, value: repair.title.value, required: true, maxLength: 500 });
-  const langField = el('select', { id: `lang-${report.id}`, required: true });
-  const codes = new Set([repair.lang.value ?? '', 'nl', 'en', 'de', 'fr', 'es', 'it', 'pt', 'pl', 'tr', 'ar', 'uk']);
-  langField.append(...[...codes].map((code) => el('option', { value: code, textContent: code ? languageName(code) : 'Choose a language' })));
+  const langField = languageSelect(repair.lang.value);
+  langField.id = `lang-${report.id}`;
   const guessed = [repair.title.suggested && 'title', repair.lang.suggested && 'language'].filter(Boolean);
   const save = el('button', { type: 'submit', className: 'quiet', textContent: 'Save and scan again' });
   const form = el('form', { noValidate: true },
@@ -171,7 +181,7 @@ function renderRepair(report, level, message, onNew) {
   );
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    runAction(save, message, 'Saving and scanning…', async () => onNew(await api(`/api/scans/${report.id}/details`, {
+    runAction(save, message, 'Saving and scanning…', async () => onNew(await api(`/api/scans/${report.id}/edits`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: titleField.value, lang: langField.value }),
@@ -212,6 +222,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
     view.addEventListener('click', () => openPdf(report));
     actions.prepend(view);
     if (report.repair) {
+      if (config.repair) actions.prepend(el('a', { className: 'button', href: `/review?id=${report.id}`, textContent: 'Review and fix' }));
       view.after(el('a', { href: `${pdfUrl(report.id)}?download`, textContent: 'Download repaired PDF' }));
     } else if (config.repair && !report.passed) {
       const fix = el('button', { type: 'button', className: 'button', textContent: 'Try to repair' });

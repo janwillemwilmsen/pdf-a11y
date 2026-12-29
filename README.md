@@ -36,12 +36,23 @@ The history is an SQLite database plus a folder with PDFs, both in the Docker vo
 
 ## Repairing
 
-**Try to repair** makes a repaired copy, scans it and shows the scores before and after. The original always stays. You can switch between both versions in the viewer, download the repaired one, correct its title and language, and scan any stored PDF again, also against another standard.
+**Try to repair** makes a repaired copy, scans it and shows the scores before and after. The original always stays. You can switch between both versions in the viewer, download the repaired one, and scan any stored PDF again, also against another standard.
 
-- Every PDF gets safe fixes: a title and language if they are missing, descriptions for links, tab order and corrected settings. A missing title comes from the file name and a missing language from the text, so check those.
+- Every PDF gets safe fixes: a title and language if they are missing, descriptions for links, tab order, correctly built list items and corrected settings. Documents of 5 pages or more without an outline (bookmarks) get one from their headings. A missing title comes from the file name and a missing language from the text, so check those.
 - Only a PDF **without tags** also gets tags, from [OpenDataLoader Accessure](https://github.com/opendataloader-project/opendataloader-pdf-accessure). It detects headings, lists, tables and images, and makes mistakes. PDFs that already have tags skip this step, because it would replace good tables and image descriptions with guesses.
 - Image descriptions aren't made up: images without one stay listed as an issue.
 - A repaired PDF doesn't claim to be PDF/UA. Add that only after a person has checked it.
+
+**Review and fix**, on a repaired PDF, shows the page next to what still needs a person:
+
+- **Images**: write a description, or mark as decoration
+- **Headings**: change levels, turn paragraphs into headings and the other way round, and make the outline
+- **Tables**: say whether the first row or column holds the headers
+- **Links**: improve the descriptions
+- **Untagged content**: mark lines, shapes and backgrounds as decoration, per page or all at once
+- **Title and language**, and advice for issues that can't be solved here, such as fonts
+
+Saving makes a new version and scans it. It can't change the reading order, build tables or add tags to real text; use the source document or a PDF editor for that.
 
 Protected PDFs are refused, a digital signature isn't valid in the repaired copy, and a scan without text needs text recognition (OCR) first. Repairs run one at a time and take from a few seconds to a few minutes.
 
@@ -58,7 +69,7 @@ Automated checks don't cover everything. A file that passes still needs a person
 - `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles, fixes and explanations, for the results and for `/help`.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
 - `lib/store.js` saves the scan history and the PDFs.
-- `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the fixes, `server.py` receives the files. Checking keeps working without it.
+- `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the automatic fixes, `review.py` the corrections by a person, `server.py` receives the files. Checking keeps working without it.
 - `verapdf/validator.xml` overrides veraPDF's settings. The image's default lists only one location per failed rule; this lists up to 500.
 
 veraPDF and the repair service process uploads inside their containers, which have no internet access. The local port is only open to your own computer. Use the Coolify setup below to put it online.

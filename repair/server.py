@@ -1,7 +1,7 @@
 """Private HTTP service around repair.py. Only the web container should reach it.
 
-POST /repair: body is the PDF, header X-Options is URL-encoded JSON.
-The answer is one line of JSON about the repair, followed by the repaired PDF.
+POST /repair, /edit, /inspect or /page: one line of JSON with options, followed by the PDF.
+The answer is one line of JSON, followed by the new PDF or, for /page, a JPEG.
 """
 import json
 import os
@@ -13,18 +13,20 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
 
 MAX_BYTES = int(os.environ.get('MAX_FILE_MB', 100)) * 1024 * 1024
 TIMEOUT = 260  # below the web server's own limit
 WORK = pathlib.Path(tempfile.gettempdir()) / 'repair'
-one_at_a_time = threading.Lock()
+# Repairs need a lot of memory; looking at a PDF shouldn't have to wait for them.
+heavy, light = threading.Semaphore(1), threading.Semaphore(2)
+SLOTS = {'/repair': heavy, '/edit': heavy, '/inspect': light, '/page': light}
+MAX_OPTIONS = 2 * 1024 * 1024
 
 
-def run(folder):
+def run(action, folder):
     # A separate process, so a crash or a hanging file can't take the service down.
     process = subprocess.Popen(
-        [sys.executable, '-I', str(pathlib.Path(__file__).with_name('repair.py')), *(str(folder / n) for n in ('in.pdf', 'out.pdf', 'options.json'))],
+        [sys.executable, str(pathlib.Path(__file__).with_name('repair.py')), action, *(str(folder / n) for n in ('in.pdf', 'out', 'options.json'))],
         stdout=subprocess.PIPE, start_new_session=True)
     try:
         output, _ = process.communicate(timeout=TIMEOUT)
@@ -56,11 +58,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get('Content-Length') or 0)
-        if self.path != '/repair' or not 0 < size <= MAX_BYTES * 1.2:
+        if self.path not in SLOTS or not 0 < size <= MAX_BYTES * 1.5:
             self.close_connection = True
             return self.answer(400, {'error': 'Bad request.'})
         with tempfile.TemporaryDirectory(dir=WORK) as name:
             folder = pathlib.Path(name)
+            options = self.rfile.readline(min(size, MAX_OPTIONS))
+            size -= len(options)
+            (folder / 'options.json').write_bytes(options)
             with (folder / 'in.pdf').open('wb') as file:
                 while size:
                     chunk = self.rfile.read(min(size, 1 << 20))
@@ -68,10 +73,9 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     file.write(chunk)
                     size -= len(chunk)
-            (folder / 'options.json').write_text(unquote(self.headers.get('X-Options', '%7B%7D')), 'utf-8')
-            with one_at_a_time:
-                result = run(folder)
-            self.answer(422 if 'error' in result else 200, result, None if 'error' in result else folder / 'out.pdf')
+            with SLOTS[self.path]:
+                result = run(self.path[1:], folder)
+            self.answer(422 if 'error' in result else 200, result, folder / 'out' if (folder / 'out').exists() and 'error' not in result else None)
 
     def log_message(self, *args):
         pass

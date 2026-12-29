@@ -228,7 +228,8 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   const service = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    seen = { options: JSON.parse(decodeURIComponent(req.headers['x-options'])), pdf: Buffer.concat(chunks).toString() };
+    const [options, ...pdf] = Buffer.concat(chunks).toString().split('\n');
+    seen = { action: req.url, options: JSON.parse(options), pdf: pdf.join('\n') };
     res.statusCode = answer.error ? 422 : 200;
     res.end(`${JSON.stringify(answer)}\n${answer.error ? '' : '%PDF-1.7\nfixed'}`);
   });
@@ -243,15 +244,16 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
 
   assert.equal((await call(`${at}/repair`, { method: 'POST' }, 'u:wrong')).status, 401);
   assert.equal((await call(`${at}/repair`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
-  assert.equal((await post(`${at}/details`, { title: 'x', lang: 'nl' })).status, 409);
+  assert.equal((await post(`${at}/edits`, { title: 'x', lang: 'nl' })).status, 409);
+  assert.equal((await call(`${at}/review`)).status, 409);
   answer = { error: 'This PDF is protected.' };
   const refused = await post(`${at}/repair`);
   assert.deepEqual([refused.status, await refused.json()], [422, answer]);
   assert.equal(store.list().total, 1);
 
-  answer = { method: 'fix', title: { value: 'Verslag é', suggested: true, changed: true }, lang: { value: 'nl', suggested: true, changed: true }, changes: ['A'], warnings: ['B'], sameLook: true };
+  answer = { method: 'fix', title: { value: 'Verslag é', suggested: true, changed: true }, lang: { value: 'nl', suggested: true, changed: true }, changes: ['A'], warnings: ['B'], imagesWithout: 3, outlineMade: true, sameLook: true };
   const repaired = await (await post(`${at}/repair`)).json();
-  assert.deepEqual(seen, { options: { name: 'Verslag é.pdf' }, pdf: '%PDF-original' });
+  assert.deepEqual(seen, { action: '/repair', options: { name: 'Verslag é.pdf' }, pdf: '%PDF-original' });
   assert.equal(repaired.name, 'Verslag é-repaired.pdf');
   assert.deepEqual(repaired.original, { id: original.id, name: 'Verslag é.pdf', hasPdf: true });
   assert.deepEqual(repaired.repair.before, { profile: 'ua1', failedRules: original.failedRules, failedChecks: 2 });
@@ -262,14 +264,23 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.deepEqual((await (await call(at)).json()).repairs.map((r) => r.id), [repaired.id]);
   assert.equal((await post(`/api/scans/${repaired.id}/repair`)).status, 409);
 
-  const details = `/api/scans/${repaired.id}/details`;
+  const review = await (await call(`/api/scans/${repaired.id}/review`)).json();
+  assert.deepEqual([seen.action, seen.pdf, review.scan.id, review.items.changes], ['/inspect', '%PDF-1.7\nfixed', repaired.id, ['A']]);
+  const picture = await call(`/api/scans/${repaired.id}/pages/2`);
+  assert.deepEqual([picture.status, picture.headers.get('content-type'), seen.options], [200, 'image/jpeg', { page: 2 }]);
+  assert.equal((await call(`/api/scans/${repaired.id}/pages/2`, {}, 'u:wrong')).status, 401);
+  assert.equal((await call(`/api/scans/${repaired.id}/pages/x`)).status, 404);
+
+  const details = `/api/scans/${repaired.id}/edits`;
   for (const bad of [{ title: ' ', lang: 'nl' }, { title: 'x', lang: '' }, { title: 'x', lang: 'nl"' }, {}]) assert.equal((await post(details, bad)).status, 400);
-  answer = { ...answer, title: { value: 'Beter', suggested: false, changed: true }, lang: { value: 'nl', suggested: false, changed: false }, changes: [], warnings: [] };
-  const corrected = await (await post(details, { title: ' Beter ', lang: 'nl' })).json();
-  assert.deepEqual(seen.options, { title: 'Beter', lang: 'nl' });
+  answer = { ...answer, title: { value: 'Beter', suggested: false, changed: true }, lang: { value: 'nl', suggested: false, changed: false }, changes: ['C'], warnings: ['D'], imagesWithout: 0, outlineMade: false, sameLook: false };
+  const images = { 4: { alt: 'Regel 1\nRegel 2' } };
+  const corrected = await (await post(details, { title: ' Beter ', lang: 'nl', images, outline: true, other: 'x' })).json();
+  assert.deepEqual([seen.action, seen.options], ['/edit', { title: 'Beter', lang: 'nl', images, outline: true }]);
+  assert.deepEqual([corrected.repair.imagesWithout, corrected.repair.outlineMade, corrected.repair.sameLook], [0, true, false]);
   assert.equal(corrected.repair.title.value, 'Beter');
   assert.deepEqual(corrected.repair.lang, { value: 'nl', suggested: false, changed: true });
-  assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A'], ['B'], original.id]);
+  assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A', 'C'], ['D', 'B'], original.id]);
 
   const again = await (await post(`/api/scans/${corrected.id}/rescan?profile=ua2`)).json();
   assert.equal(again.profile, 'ua2');

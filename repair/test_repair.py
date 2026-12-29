@@ -7,6 +7,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, String
 
 import repair
+import review
 
 
 def make(path, text='The report is for you and it is about the work that we do with this team.', **root):
@@ -44,10 +45,10 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(result['title'], {'value': 'Mijn rapport 2026', 'suggested': True, 'changed': True})
         self.assertEqual(result['lang'], {'value': 'en', 'suggested': True, 'changed': True})
         self.assertTrue(result['sameLook'])
-        self.assertIn('1 image still needs a description, or should be marked as decoration.', result['warnings'])
+        self.assertEqual(result['imagesWithout'], 1)
         with pikepdf.open(self.target) as out:
-            self.assertEqual([str(n.S) for n in repair.structure_elements(out)].count('/Table'), 1)
-            self.assertIn('image 1', [str(n.get('/Alt', '')) for n in repair.structure_elements(out)])
+            self.assertEqual([e.kind for e in repair.structure(out)].count('Table'), 1)
+            self.assertIn('image 1', [review.description(e.node) for e in repair.structure(out)])
             self.assertTrue(out.Root.MarkInfo.Marked)
             self.assertEqual(str(out.pages[0].Annots[0].Contents), 'The report')
             self.assertEqual(str(out.pages[0].Annots[1].Contents), 'Link in this document')
@@ -72,8 +73,7 @@ class RepairTest(unittest.TestCase):
     def test_correction_only_changes_title_and_language(self):
         pdf, path = make(self.source, Lang=String('en'))
         pdf.save(path)
-        result = self.run_repair(title='Één titel', lang='nl')
-        self.assertEqual(result['method'], 'fix')
+        repair.edit(self.source, self.target, {'title': 'Één titel', 'lang': 'nl'})
         with pikepdf.open(self.target) as out, out.open_metadata() as meta:
             self.assertEqual((meta['dc:title'], str(out.docinfo.Title), str(out.Root.Lang)), ('Één titel', 'Één titel', 'nl'))
             self.assertFalse(repair.has_tags(out))
@@ -104,8 +104,7 @@ class RepairTest(unittest.TestCase):
         pdf.save(path)
         self.run_repair(name='x.pdf')
         self.source.write_bytes(self.target.read_bytes())
-        with self.assertRaisesRegex(repair.RepairError, 'nothing'):
-            self.run_repair(name='x.pdf')
+        self.assertEqual(self.run_repair(name='x.pdf')['changes'], [])
 
     def test_pages_that_look_different_are_noticed(self):
         make(self.source)[0].save(self.source)
@@ -117,7 +116,112 @@ class RepairTest(unittest.TestCase):
             pdf, _ = make(self.source)
             pdf.Root.StructTreeRoot = tags(pdf, alt)
             repair.drop_placeholder_descriptions(pdf)
-            self.assertEqual(any('/Alt' in n for n in repair.structure_elements(pdf)), kept, alt)
+            self.assertEqual(any('/Alt' in e.node for e in repair.structure(pdf)), kept, alt)
+
+
+def rich(path):
+    """One page with a heading, paragraph, image, two-by-two table, badly built list, link, and loose content."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(600, 800))
+    page.obj.Resources = Dictionary(Font=Dictionary(F1=pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))))
+    page.obj.StructParents = 0
+    words = ['Title here', 'Some text', None, 'Name', 'Age', 'Ann', '41', 'Item one']
+    content = ['0.9 g 0 0 600 800 re f 0 g']
+    for i, word in enumerate(words):
+        y = 740 - 40 * i
+        draw = f'BT /F1 12 Tf 40 {y} Td ({word}) Tj ET' if word else f'1 0 0 rg 40 {y} 30 20 re f 0 g'
+        content.append(f'/Span <</MCID {i}>> BDC {draw} EMC')
+    content.append('BT /F1 12 Tf 40 100 Td (loose) Tj ET /Artifact BMC 10 10 5 5 re f EMC')
+    page.obj.Contents = pdf.make_stream('\n'.join(content).encode())
+    root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, RoleMap=Dictionary(Kop=Name.H2)))
+    pdf.Root.StructTreeRoot = root
+    owners = {}
+
+    def tag(parent, kind, mcid=None):
+        node = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name('/' + kind), P=parent, Pg=page.obj))
+        if mcid is not None:
+            node.K = mcid
+            owners[mcid] = node
+        if '/K' not in parent:
+            parent.K = Array([])
+        parent.K.append(node)
+        return node
+
+    top = tag(root, 'Document')
+    tag(top, 'Kop', 0)
+    tag(top, 'P', 1)
+    tag(top, 'Figure', 2)
+    table = tag(top, 'Table')
+    for cells in ((3, 4), (5, 6)):
+        row = tag(table, 'TR')
+        for mcid in cells:
+            tag(row, 'TD', mcid)
+    tag(tag(tag(top, 'L'), 'LI'), 'P', 7)
+    root.ParentTree = pdf.make_indirect(Dictionary(Nums=Array([0, pdf.make_indirect(Array([owners[i] for i in range(8)]))])))
+    page.obj.Annots = Array([pdf.make_indirect(Dictionary(Type=Name.Annot, Subtype=Name.Link, Rect=Array([38, 695, 95, 714]), Contents=String('x')))])
+    pdf.save(path)
+
+
+class ReviewTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source, self.target = (pathlib.Path(folder.name) / n for n in ('in.pdf', 'out.pdf'))
+        rich(self.source)
+        self.seen = review.inspect(self.source)
+
+    def edit(self, **options):
+        return repair.edit(self.source, self.target, options), review.inspect(self.target)
+
+    def test_everything_is_listed_with_its_place(self):
+        seen = self.seen
+        self.assertEqual([(b['level'], b['text']) for b in seen['blocks']], [('H2', 'Title here'), ('P', 'Some text')])
+        self.assertEqual([(i['alt'], i['canHide']) for i in seen['images']], [('', True)])
+        x, y, width, height = seen['images'][0]['box']
+        for value, expected in ((x, 40 / 600), (y, 120 / 800), (width, 30 / 600), (height, 20 / 800)):
+            self.assertAlmostEqual(value, expected, 2)
+        self.assertEqual(seen['tables'][0]['preview'], [['Name', 'Age'], ['Ann', '41']])
+        self.assertEqual((seen['links'][0]['text'], seen['links'][0]['description']), ('Some text', 'x'))
+        self.assertEqual([(g['kind'], g['count'], g['text']) for g in seen['untagged']], [('shapes', 1, ''), ('text', 1, 'loose')])
+
+    def test_corrections_are_applied(self):
+        heading, paragraph = (str(b['id']) for b in self.seen['blocks'])
+        result, after = self.edit(
+            images={str(self.seen['images'][0]['id']): {'decoration': True}}, links={'0-0': 'Read more'},
+            headings={heading: 'H1', paragraph: 'H2'}, tables={str(self.seen['tables'][0]['id']): 'row'},
+            untagged=[{'page': 1, 'kind': 'shapes'}], outline=True)
+        self.assertTrue(result['sameLook'])
+        self.assertEqual(result['imagesWithout'], 0)
+        self.assertEqual([b['level'] for b in after['blocks']], ['H1', 'H2'])
+        self.assertEqual((after['images'], after['links'][0]['description']), ([], 'Read more'))
+        self.assertEqual((after['tables'][0]['headerRow'], after['tables'][0]['headerColumn']), (True, False))
+        self.assertEqual([g['kind'] for g in after['untagged']], ['text'])
+        with pikepdf.open(self.target) as pdf, pdf.open_outline() as outline:
+            self.assertEqual([(i.title, [c.title for c in i.children]) for i in outline.root], [('Title here', ['Some text'])])
+            self.assertIsNone(pdf.Root.StructTreeRoot.ParentTree.Nums[1][2])
+
+    def test_description_is_saved(self):
+        result, after = self.edit(images={str(self.seen['images'][0]['id']): {'alt': ' Een rood vlak '}})
+        self.assertEqual((after['images'][0]['alt'], result['imagesWithout']), ('Een rood vlak', 0))
+
+    def test_list_items_are_corrected(self):
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            self.assertEqual(review.fix_list_items(pdf, review.structure(pdf)), 1)
+            self.assertEqual(review.fix_list_items(pdf, review.structure(pdf)), 0)
+            self.assertEqual([e.kind for e in review.structure(pdf)][-4:], ['L', 'LI', 'LBody', 'P'])
+
+    def test_wrong_corrections_are_refused(self):
+        heading = str(self.seen['blocks'][0]['id'])
+        for edits in ({'images': {heading: {'alt': 'x'}}}, {'images': {'999': {'alt': 'x'}}}, {'headings': {heading: 'Table'}},
+                      {'links': {'0-0': ' '}}, {'links': {'5-5': 'x'}}, {'untagged': [{'page': 9, 'kind': 'text'}]}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(**edits)
+
+    def test_page_picture(self):
+        review.render(self.source, self.target, 1)
+        self.assertEqual(self.target.read_bytes()[:2], b'\xff\xd8')
+        with self.assertRaises(repair.RepairError):
+            review.render(self.source, self.target, 2)
 
 
 if __name__ == '__main__':

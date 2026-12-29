@@ -6,7 +6,7 @@ import { createAuth } from './lib/auth.js';
 import { DownloadError, downloadPdf } from './lib/download.js';
 import { GUIDE } from './lib/guidance.js';
 import { createLimiter } from './lib/limiter.js';
-import { RepairError, repairPdf } from './lib/repair.js';
+import { callRepair, RepairError } from './lib/repair.js';
 import { normaliseReport, PROFILES, ReportError } from './lib/report.js';
 import { createStore } from './lib/store.js';
 
@@ -19,6 +19,8 @@ const STATIC = {
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/history.js': ['history.js', 'text/javascript; charset=utf-8'],
   '/help.js': ['help.js', 'text/javascript; charset=utf-8'],
+  '/review': ['review.html', 'text/html; charset=utf-8'],
+  '/review.js': ['review.js', 'text/javascript; charset=utf-8'],
   '/scan.js': ['scan.js', 'text/javascript; charset=utf-8'],
   '/shared.js': ['shared.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -141,6 +143,10 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     });
   }
 
+  function needRepair() {
+    if (!repairUrl) throw new HttpError(503, 'Repairing is switched off on this server.');
+  }
+
   // The three actions below finish even when the visitor leaves; the result is then in the history.
   async function rescan(id, url) {
     const scan = found(store.get(id));
@@ -153,10 +159,10 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     });
   }
 
-  async function saveRepair(scan, options, merge) {
-    if (!repairUrl) throw new HttpError(503, 'Repairing is switched off on this server.');
+  async function saveRepair(scan, action, options, merge) {
+    needRepair();
     return limitRepairs(async () => {
-      const { pdf, ...result } = await repairPdf(repairUrl, await storedPdf(scan.id), options);
+      const { file: pdf, ...result } = await callRepair(repairUrl, action, await storedPdf(scan.id), options);
       const report = await limit(() => check(pdf, scan.profile));
       return merge(pdf, report, result);
     });
@@ -165,24 +171,52 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
   async function repair(id) {
     const scan = found(store.get(id));
     if (scan.repair) throw new HttpError(409, 'This version is already repaired.');
-    return saveRepair(scan, { name: scan.name }, (pdf, report, result) => {
+    return saveRepair(scan, 'repair', { name: scan.name }, (pdf, report, result) => {
       const before = { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks };
       return store.add(`${scan.name.replace(/\.pdf$/i, '').slice(0, 240)}-repaired.pdf`, pdf, { ...report, repair: { ...result, before } }, id);
     });
   }
 
-  // A person corrects the title and language of a repaired PDF.
-  async function correct(id, req) {
+  function repairedScan(id) {
     const scan = found(store.get(id));
     if (!scan.repair) throw new HttpError(409, 'Repair this PDF first.');
+    return scan;
+  }
+
+  // What a person can correct in a repaired PDF.
+  async function inspect(id) {
+    needRepair();
+    const scan = repairedScan(id);
+    const { file, ...items } = await callRepair(repairUrl, 'inspect', await storedPdf(id));
+    return { scan, items };
+  }
+
+  async function sendPage(send, id, page) {
+    needRepair();
+    found(store.get(id));
+    const { file } = await callRepair(repairUrl, 'page', await storedPdf(id), { page });
+    // Stored PDFs never change, and this makes going back to a page instant.
+    send(200, file, 'image/jpeg', { 'Cache-Control': 'private, max-age=600' });
+  }
+
+  // Saves corrections by a person as a new version. The repair service checks everything but the title and language.
+  async function correct(id, req) {
+    const scan = repairedScan(id);
     let input;
     try { input = JSON.parse(await readBody(req, 1024 * 1024)); } catch { /* reported below */ }
     const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
     if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
     if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
-    return saveRepair(scan, { title, lang: input.lang }, (pdf, report, result) => {
+    const { images, links, headings, tables, untagged, outline } = input;
+    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, headings, tables, untagged, outline }, (pdf, report, result) => {
+      const { repair: before } = scan;
       const merged = {
-        ...scan.repair,
+        ...before,
+        changes: [...before.changes, ...result.changes],
+        warnings: [...result.warnings, ...before.warnings],
+        imagesWithout: result.imagesWithout,
+        outlineMade: before.outlineMade || result.outlineMade,
+        sameLook: before.sameLook && result.sameLook,
         title: { ...result.title, changed: scan.repair.title.changed || result.title.changed },
         lang: { ...result.lang, changed: scan.repair.lang.changed || result.lang.changed },
       };
@@ -268,7 +302,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (route === 'DELETE /admin/api/scans') return send(200, { deleted: store.removeAll() });
       const [, pdfId] = /^\/api\/scans\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (pdfId && req.method === 'GET') return await sendPdf(res, pdfId, url.searchParams.has('download'));
-      const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|details)$/.exec(url.pathname) ?? [];
+      const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|edits)$/.exec(url.pathname) ?? [];
       if (scanId && req.method === 'POST') {
         if (action === 'rescan') return send(200, await rescan(scanId, url));
         return send(200, action === 'repair' ? await repair(scanId) : await correct(scanId, req));
@@ -276,6 +310,8 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       const [, area, id] = /^(\/admin)?\/api\/scans\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
       if (id && !area && req.method === 'GET') return send(200, found(store.get(id)));
       if (id && area && req.method === 'DELETE') return send(200, { deleted: found(store.remove(id)) });
+      const [, reviewId, page] = /^\/api\/scans\/([0-9a-f-]{36})\/(?:review|pages\/(\d{1,6}))$/.exec(url.pathname) ?? [];
+      if (reviewId && req.method === 'GET') return page ? await sendPage(send, reviewId, Number(page)) : send(200, await inspect(reviewId));
       if (route === 'GET /api/guide') return send(200, GUIDE);
       if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl) });
       if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {

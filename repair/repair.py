@@ -1,6 +1,11 @@
-"""Repairs one PDF: repair.py <input.pdf> <output.pdf> <options.json>. Prints what it did as JSON.
+"""Works on one PDF: repair.py <action> <input.pdf> <output> <options.json>. Prints what it did as JSON.
 
-Options: name (original file name), and for a correction by a person: title and lang.
+Actions:
+  repair   automatic fixes; option name is the original file name
+  edit     corrections by a person: title, lang and those in review.py
+  inspect  lists what a person can correct
+  page     draws one page as a JPEG; option page is its number
+
 A PDF that already has tags keeps them. Only a PDF without tags goes through Accessure, because
 that replaces existing tables and image descriptions with its own guesses.
 """
@@ -17,8 +22,12 @@ import pypdfium2 as pdfium
 from PIL import ImageChops
 from pikepdf import Array, Dictionary, Name, String
 
+import review
+from review import RepairError, plural, structure
+
 JAR = os.environ.get('ACCESSURE_JAR', '/opt/accessure.jar')
 JAVA_TIMEOUT = 200
+LONG_DOCUMENT = 5  # pages; from here on an outline is worth having
 COMMON_WORDS = {
     'nl': 'de het een en van is dat op te voor met niet zijn je aan ook als naar wordt',
     'en': 'the and of to is that for with not are you on as it this from be',
@@ -27,35 +36,9 @@ COMMON_WORDS = {
 }
 
 
-class RepairError(Exception):
-    """A problem that can be shown to the user."""
-
-
-def plural(n, one, many):
-    return f'{n} {one if n == 1 else many}'
-
-
-def structure_elements(pdf):
-    root = pdf.Root.get('/StructTreeRoot')
-    stack, seen = [root.get('/K')] if isinstance(root, Dictionary) else [], set()
-    while stack:
-        node = stack.pop()
-        if isinstance(node, Array):
-            stack.extend(node)
-        elif isinstance(node, Dictionary):
-            if node.is_indirect:
-                if node.objgen in seen:
-                    continue
-                seen.add(node.objgen)
-            if '/S' in node:
-                yield node
-            if '/K' in node:
-                stack.append(node.K)
-
-
 def has_tags(pdf):
     # Some programs write an empty structure; that doesn't count.
-    return any(node.S != Name.Document for node in structure_elements(pdf))
+    return any(e.node.S != Name.Document for e in structure(pdf))
 
 
 def add_tags(source, folder):
@@ -76,7 +59,7 @@ def add_tags(source, folder):
 
 def drop_placeholder_descriptions(pdf):
     # Accessure calls every image "image 1", "image 2"… That satisfies the checks but tells nobody anything.
-    for node in structure_elements(pdf):
+    for node in (element.node for element in structure(pdf)):
         if '/Alt' in node and re.fullmatch(r'\s*(image|picture|figure)?\s*\d*\s*', str(node.Alt), re.I):
             del node['/Alt']
 
@@ -155,12 +138,12 @@ def drop_font_lists(pdf):
     return fonts
 
 
-def pages_that_differ(before, after):
+def pages_that_differ(before, after, pages=None):
     a, b = pdfium.PdfDocument(before), pdfium.PdfDocument(after)
     if len(a) != len(b):
         raise RepairError('The repair changed the number of pages, so its result was thrown away.')
     differ = []
-    for i in range(len(a)):
+    for i in range(len(a)) if pages is None else pages:
         one, two = (doc[i].render(scale=0.6).to_pil().convert('L') for doc in (a, b))
         # Small rounding differences at the edges of letters are invisible.
         if one.size != two.size or sum(ImageChops.difference(one, two).histogram()[64:]) > one.width * one.height * 0.0005:
@@ -168,8 +151,15 @@ def pages_that_differ(before, after):
     return differ
 
 
+def compare(source, target, warnings, pages=None):
+    differ = pages_that_differ(source, target, pages)
+    if differ:
+        shown = ', '.join(map(str, differ[:20])) + (' and more' if len(differ) > 20 else '')
+        warnings.insert(0, f'Compare with the original: {"page" if len(differ) == 1 else "pages"} {shown} may look different.')
+    return not differ
+
+
 def repair(source, target, options):
-    correction = bool(options.get('title') or options.get('lang'))
     changes, warnings = [], []
     try:
         with pikepdf.open(source) as pdf:
@@ -184,7 +174,7 @@ def repair(source, target, options):
     doc = pdfium.PdfDocument(source)
     method = 'fix'
     path = source
-    if not tagged and not correction:
+    if not tagged:
         if any(doc[i].get_textpage().count_chars() > 0 for i in range(len(doc))):
             try:
                 path = add_tags(source, target.parent)
@@ -199,13 +189,13 @@ def repair(source, target, options):
             if not has_tags(pdf):
                 raise RepairError('Tags couldn’t be added to this PDF.')
             drop_placeholder_descriptions(pdf)
-            kinds = collections.Counter(str(node.S) for node in structure_elements(pdf))
+            kinds = collections.Counter(str(element.node.S) for element in structure(pdf))
             headings = sum(n for kind, n in kinds.items() if re.fullmatch(r'/H\d*', kind))
             found = [plural(n, one, many) for n, one, many in (
                 (headings, 'heading', 'headings'), (kinds['/P'], 'paragraph', 'paragraphs'), (kinds['/L'], 'list', 'lists'),
                 (kinds['/Table'], 'table', 'tables'), (kinds['/Figure'], 'image', 'images')) if n]
             changes.append('Tags added' + (f': {", ".join(found)}' if found else ''))
-            warnings.append('Headings, lists, tables and the reading order were detected automatically, and mistakes are likely. Check them in a PDF editor.')
+            warnings.append('Headings, lists, tables and the reading order were detected automatically, and mistakes are likely. Check them.')
         title, lang = set_title_and_language(pdf, doc, options)
         viewer = pdf.Root.get('/ViewerPreferences')
         if not isinstance(viewer, Dictionary):
@@ -228,30 +218,54 @@ def repair(source, target, options):
             warnings.append(f'{plural(generic, "link has", "links have")} only the general description “Link in this document”.')
         if tabs:
             changes.append(f'Tab order set on {plural(tabs, "page", "pages")}')
+        items = review.fix_list_items(pdf, structure(pdf))
+        if items:
+            changes.append(f'Structure corrected of {plural(items, "list item", "list items")}')
         fonts = drop_font_lists(pdf)
         if fonts:
             changes.append(f'Unneeded character lists removed from {plural(fonts, "font", "fonts")}')
-        bare = sum(1 for n in structure_elements(pdf) if n.S == Name.Figure and not str(n.get('/Alt', '')).strip() and not str(n.get('/ActualText', '')).strip())
-        if bare:
-            warnings.append(f'{plural(bare, "image still needs", "images still need")} a description, or should be marked as decoration.')
-        if not (changes or title['changed'] or lang['changed']):
-            raise RepairError('There is nothing in this PDF that can be repaired automatically.')
+        elements = structure(pdf)
+        outline = False
+        if len(pdf.pages) >= LONG_DOCUMENT and not review.has_outline(pdf):
+            entries = review.outline_entries(review.Layout(pdfium.PdfDocument(path)), elements)
+            if len(entries) > 2:
+                changes.append(review.make_outline(pdf, entries))
+                outline = True
+        images = review.images_without_description(elements)
         pdf.save(target)
 
-    # A correction doesn't touch the pages, and comparing them can be slow.
-    differ = [] if correction else pages_that_differ(source, target)
-    if differ:
-        shown = ', '.join(map(str, differ[:20])) + (' and more' if len(differ) > 20 else '')
-        warnings.insert(0, f'Compare with the original: {"page" if len(differ) == 1 else "pages"} {shown} may look different.')
+    same_look = compare(source, target, warnings)
     if signed:
         warnings.insert(0, 'The original has a digital signature, which isn’t valid for the repaired version.')
-    return {'method': method, 'title': title, 'lang': lang, 'changes': changes, 'warnings': warnings, 'sameLook': not differ}
+    return {'method': method, 'title': title, 'lang': lang, 'changes': changes, 'warnings': warnings,
+            'imagesWithout': images, 'outlineMade': outline, 'sameLook': same_look}
 
+
+def edit(source, target, options):
+    warnings = []
+    doc = pdfium.PdfDocument(source)
+    with pikepdf.open(source) as pdf:
+        title, lang = set_title_and_language(pdf, doc, options)
+        changes, rewritten = review.apply(pdf, review.Layout(doc), options)
+        images = review.images_without_description(structure(pdf))
+        pdf.save(target)
+    # Only rewritten pages can look different, and comparing is slow.
+    same_look = compare(source, target, warnings, rewritten)
+    return {'title': title, 'lang': lang, 'changes': changes, 'warnings': warnings,
+            'imagesWithout': images, 'outlineMade': bool(options.get('outline')), 'sameLook': same_look}
+
+
+ACTIONS = {
+    'repair': repair,
+    'edit': edit,
+    'inspect': lambda source, target, options: review.inspect(source),
+    'page': lambda source, target, options: review.render(source, target, int(options['page'])),
+}
 
 if __name__ == '__main__':
-    source, target, options = map(pathlib.Path, sys.argv[1:4])
+    source, target, options = map(pathlib.Path, sys.argv[2:5])
     try:
-        result = repair(source, target, json.loads(options.read_text('utf-8')))
+        result = ACTIONS[sys.argv[1]](source, target, json.loads(options.read_text('utf-8')))
     except RepairError as error:
         result = {'error': str(error)}
     except (pikepdf.PdfError, pdfium.PdfiumError) as error:
