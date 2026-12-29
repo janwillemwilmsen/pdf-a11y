@@ -215,12 +215,69 @@ class ReviewTest(unittest.TestCase):
 
     def test_wrong_corrections_are_refused(self):
         heading = str(self.seen['blocks'][0]['id'])
-        for edits in ({'images': {heading: {'alt': 'x'}}}, {'images': {'999': {'alt': 'x'}}}, {'headings': {heading: 'Table'}},
+        for edits in ({'images': {heading: {'alt': 'x'}}}, {'images': {'999': {'alt': 'x'}}}, {'headings': {heading: 'Table'}}, {'lists': {heading: 'paragraphs'}},
                       {'links': {'0-0': ' '}}, {'links': {'5-5': 'x'}}, {'untagged': [{'page': 9, 'parts': [0], 'as': 'P'}]},
                       {'untagged': [{'page': 1, 'parts': [0], 'as': 'Table'}]}, {'untagged': [{'page': 1, 'parts': [7], 'as': 'P'}]},
                       {'untagged': [{'page': 1, 'parts': [0], 'as': 'P', 'slot': 6}]}, {'untagged': [{'page': 1, 'parts': [0, 0], 'as': 'P'}]}):
             with self.assertRaises(repair.RepairError):
                 self.edit(**edits)
+
+    def test_tagged_content_is_listed_in_reading_order(self):
+        self.assertEqual([(t['kind'], t['text'], t['depth']) for t in self.seen['tagged']], [
+            ('H2', 'Title here', 0), ('P', 'Some text', 0), ('Figure', '', 0), ('Table', 'Name Age Ann 41', 0), ('L', '', 0), ('LI', 'Item one', 0)])
+        self.assertEqual([(l['count'], l['items'], l['nested']) for l in self.seen['lists']], [(1, ['Item one'], False)])
+
+    def test_text_without_a_type_gets_one(self):
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            review.structure(pdf)[2].node.S = Name.NonStruct
+            pdf.save(self.source)
+        block = review.inspect(self.source)['blocks'][1]
+        self.assertEqual((block['level'], block['text']), ('NonStruct', 'Some text'))
+        self.assertEqual(self.edit(headings={str(block['id']): 'P'})[1]['blocks'][1]['level'], 'P')
+
+    def test_pieces_of_text_are_joined(self):
+        self.loose_page('BT /F1 12 Tf 40 700 Td (One ) Tj 0 -40 Td (two ) Tj 0 -40 Td (  ) Tj 0 -40 Td (three) Tj 0 -40 Td (four) Tj ET')
+        self.edit(untagged=[{'page': 1, 'parts': [n], 'as': 'P'} for n in (0, 1, 4, 2, 3)])
+        with pikepdf.open(self.target) as pdf:
+            for element in review.structure(pdf)[1:]:
+                element.node.S = Name.NonStruct
+            pdf.save(self.source)
+        blocks = review.inspect(self.source)['blocks']
+        self.assertEqual([(b['text'], b['joinTo']) for b in blocks], [('One', None), ('two', 1), ('three', 2), ('four', 4)])
+        # The empty piece in between goes along.
+        _, after = self.edit(headings={'1': 'LI', '2': 'join:1', '4': 'join:2', '5': 'P'})
+        self.assertEqual(([l['items'] for l in after['lists']], [b['text'] for b in after['blocks']]), ([['One two three']], ['four']))
+        for wrong in ({'2': 'join:4'}, {'4': 'join:0'}, {'2': 'join:2'}, {'1': 'Artifact', '2': 'join:1'}, {'2': 'join:99'}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(headings=wrong)
+
+    def test_list_becomes_paragraphs(self):
+        for simple in (False, True):
+            if simple:  # with the text directly in the body of the item
+                with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+                    review.structure(pdf)[-1].node.S = Name.LBody
+                    pdf.save(self.source)
+            result, after = self.edit(lists={str(self.seen['lists'][0]['id']): 'paragraphs'})
+            self.assertEqual((after['lists'], after['blocks'][-1]['text'], after['blocks'][-1]['level']), ([], 'Item one', 'P'))
+            self.assertIn('1 list was turned into paragraphs', result['changes'])
+
+    def test_paragraphs_become_a_list(self):
+        self.loose_page('BT /F1 12 Tf 40 700 Td (Intro) Tj 0 -40 Td (- one) Tj 0 -40 Td (- two) Tj 0 -40 Td (- three) Tj ET')
+        self.edit(untagged=[{'page': 1, 'parts': [n], 'as': 'P'} for n in range(4)])
+        self.source.write_bytes(self.target.read_bytes())
+        seen = review.inspect(self.source)
+        self.assertEqual(seen['maybeLists'], [[2, 3, 4]])
+        # The second time, the last one joins the list that is already there.
+        _, after = self.edit(headings={'2': 'LI', '3': 'LI'})
+        self.assertEqual([(l['count'], l['items']) for l in after['lists']], [(2, ['- one', '- two'])])
+        self.source.write_bytes(self.target.read_bytes())
+        last = str(after['blocks'][-1]['id'])
+        _, after = self.edit(headings={last: 'LI', '1': 'Artifact'})
+        self.assertEqual(([l['items'] for l in after['lists']], after['blocks'], after['untagged']), ([['- one', '- two', '- three']], [], []))
+        with pikepdf.open(self.target) as pdf:
+            elements = review.structure(pdf)
+            self.assertEqual([e.kind for e in elements], ['Document', 'L', *['LI', 'LBody'] * 3])
+            self.assertTrue(all(review.same(e.node.P, e.parent.node) for e in elements[1:]))
 
     def test_untagged_content_gets_tags(self):
         result, after = self.edit(untagged=[
@@ -271,6 +328,41 @@ class ReviewTest(unittest.TestCase):
     def test_shapes_near_each_other_are_grouped(self):
         page = self.loose_page('0 0 600 800 re f 40 600 20 20 re f 62 600 20 40 re f 400 100 20 20 re f')
         self.assertEqual([len(g['parts']) for g in page['groups']], [1, 2, 1])
+
+    def pdf2(self):
+        """The test page as PDF 2.0, with every tag in a namespace."""
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            root = pdf.Root.StructTreeRoot
+            standard = pdf.make_indirect(Dictionary(Type=Name.Namespace, NS=String('http://iso.org/pdf2/ssn')))
+            own = pdf.make_indirect(Dictionary(Type=Name.Namespace, NS=String('http://example.com'), RoleMapNS=Dictionary(Kop=Array([Name.H2, standard]))))
+            root.Namespaces = Array([standard, own])
+            del root['/RoleMap']
+            for element in review.structure(pdf):
+                element.node.NS = own if element.node.S == Name.Kop else standard
+            with pdf.open_metadata() as meta:
+                meta['pdfuaid:part'] = '2'
+            pdf.save(self.source, force_version='2.0')
+
+    def test_pdf_2_is_understood(self):
+        self.pdf2()
+        seen = review.inspect(self.source)
+        self.assertEqual([(b['level'], b['text']) for b in seen['blocks']], [('H2', 'Title here'), ('P', 'Some text')])
+        _, after = self.edit(headings={str(seen['blocks'][0]['id']): 'H1'}, outline=True)
+        self.assertEqual(after['blocks'][0]['level'], 'H1')
+        with pikepdf.open(self.target) as pdf:
+            self.assertEqual(pdf.pdf_version, '2.0')
+            self.assertEqual(str(pdf.Root.Outlines.First.A.SD[0].S), '/H1')
+
+    def test_what_a_pdf_says_about_itself(self):
+        self.assertEqual(review.about(self.source), {'version': '1.3', 'tagged': True, 'claims': []})
+        self.pdf2()
+        self.assertEqual(review.about(self.source), {'version': '2.0', 'tagged': True, 'claims': ['ua2']})
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            pdf.Root.Metadata = pdf.make_stream(b'<x:xmpmeta broken')
+            pdf.Root.Version = Name('/1.7')
+            del pdf.Root['/StructTreeRoot']
+            pdf.save(self.source, force_version='1.4')
+        self.assertEqual(review.about(self.source), {'version': '1.7', 'tagged': False, 'claims': []})
 
     def test_page_picture(self):
         review.render(self.source, self.target, 1)

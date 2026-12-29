@@ -23,6 +23,8 @@ SETTINGS = {'Td', 'TD', 'Tm', 'T*', 'Tc', 'Tw', 'Tz', 'TL', 'Tf', 'Tr', 'Ts', 'g
             'gs', 'w', 'J', 'j', 'M', 'd', 'ri', 'i'}
 # Tags that only group other tags, so new tags can go between their parts.
 CONTAINERS = {'Document', 'DocumentFragment', 'Part', 'Art', 'Sect', 'Div', 'Aside', 'BlockQuote', 'NonStruct'}
+BLOCKS = CONTAINERS | {'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Figure', 'Formula', 'Table', 'L', 'TOC'}
+STANDARD_NAMESPACES = {'http://iso.org/pdf/ssn', 'http://iso.org/pdf2/ssn'}
 LOOSE = 1_000_000  # numbers from here on stand for untagged content, see `stamp`
 
 
@@ -60,6 +62,17 @@ def kids(node):
     return list(k) if isinstance(k, Array) else [] if k is None else [k]
 
 
+def in_standard_namespace(space):
+    return isinstance(space, Dictionary) and str(space.get('/NS')) in STANDARD_NAMESPACES
+
+
+def retag(node, kind):
+    node.S = Name('/' + kind)
+    # In a program's own namespace, a standard tag would mean nothing.
+    if '/NS' in node and not in_standard_namespace(node.NS):
+        del node['/NS']
+
+
 def structure(pdf):
     """All structure elements in document order."""
     root = pdf.Root.get('/StructTreeRoot')
@@ -68,11 +81,18 @@ def structure(pdf):
     roles = root.get('/RoleMap')
     pages = {page.obj.objgen: i for i, page in enumerate(pdf.pages)}
 
-    def kind_of(tag):
+    def kind_of(node):
+        """The standard tag. A program's own tags lead to one, in PDF 2.0 through their namespace."""
+        tag, space = str(node.S), node.get('/NS')
         for _ in range(10):
-            if tag[1:] in STANDARD or not isinstance(roles, Dictionary) or tag not in roles:
+            own = space.get('/RoleMapNS') if isinstance(space, Dictionary) else None
+            if isinstance(own, Dictionary) and tag in own:
+                target = own[tag]
+                tag, space = (str(target[0]), target[1]) if isinstance(target, Array) else (str(target), None)
+            elif in_standard_namespace(space) or tag[1:] in STANDARD or not isinstance(roles, Dictionary) or tag not in roles:
                 break
-            tag = str(roles[tag])
+            else:
+                tag = str(roles[tag])
         return tag[1:]
 
     def page_of(node, inherited):
@@ -98,7 +118,7 @@ def structure(pdf):
                 if node.objgen in seen:
                     continue
                 seen.add(node.objgen)
-            element = Element(node, parent, page, kind_of(str(node.S)))
+            element = Element(node, parent, page, kind_of(node))
             if parent:
                 parent.children.append(element)
             found.append(element)
@@ -419,7 +439,7 @@ def group_shapes(shapes, size):
     return found
 
 
-BULLET = re.compile(r'\s*([•▪◦‣●○■–—*-]|\d{1,3}[.)])(\s|$)')
+BULLET = re.compile(r'\s*([•▪◦‣●○■\uf0b7\uf0a7→⟶➔➢►–—*-]|\d{1,3}[.)])(\s|$)')
 
 
 def group_text(words):
@@ -474,7 +494,8 @@ def anchors(elements):
     open_to, found = set(), []
     for element in elements:
         if element.parent is None or id(element.parent) in open_to:
-            if element.kind in CONTAINERS and not element.content and not element.objects:
+            loose = element.content or element.objects
+            if element.kind in CONTAINERS and (not loose or any(child.kind in BLOCKS for child in element.children)):
                 open_to.add(id(element))
             else:
                 found.append(element)
@@ -526,14 +547,81 @@ def untagged(layout, kinds, elements):
     return found
 
 
+def tagged(elements, place):
+    """All tagged content in reading order, in the pieces a person thinks in: a paragraph, a table, a list and its items."""
+    found, covered = [], {}
+    for i, element in enumerate(elements):
+        above = covered.get(id(element.parent))  # None: not part of a piece yet; otherwise how many lists it is in
+        picture = element.kind in ('Figure', 'Formula')
+        part = element.kind in ('L', 'LI') and above
+        container = element.kind in CONTAINERS and above is None
+        covered[id(element)] = None if container else (above or 0) + (element.kind == 'L')
+        refs = element.content if container else own_refs(element) if element.kind == 'LI' else element.refs()
+        if above is not None and not picture and not part or container and not refs:
+            continue
+        where, text = place(element, refs)
+        if where['box'] or picture:
+            found.append({'id': i, **where, 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
+                          'text': '' if element.kind == 'L' else text[:200], 'alt': description(element.node)[:200] if picture else ''})
+    return found
+
+
+def own_refs(element):
+    """The content of a list item without the lists inside it."""
+    return element.content + [ref for child in element.children if child.kind != 'L' for ref in own_refs(child)]
+
+
+def is_text(element):
+    """Whether a person can say what this text is: a heading, a paragraph, or text whose tag only groups."""
+    if HEADING.fullmatch(element.kind):
+        return True
+    if element.kind != 'P' and (element.kind not in CONTAINERS or not element.content or any(child.kind in BLOCKS for child in element.children)):
+        return False
+    return not element.within({'Table', 'L', 'TOC', 'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Figure'})
+
+
+def text_before(elements, texts):
+    """The text that each text comes right after, under the same tag: the only one it can be joined to."""
+    numbers, found = {id(element): i for i, element in enumerate(elements)}, {}
+    for family in [[e for e in elements if e.parent is None], *(e.children for e in elements)]:
+        last = None
+        for child in family:
+            n = numbers[id(child)]
+            if n in texts:
+                if last is not None:
+                    found[n] = last
+                last = n
+            elif not is_text(child):  # empty pieces in between don't matter
+                last = None
+    return found
+
+
+def look_like_lists(elements, texts):
+    """Paragraphs in a row that all start with a bullet or number. `texts` holds the text of each paragraph."""
+    numbers = {id(element): i for i, element in enumerate(elements)}
+    families = [[e for e in elements if e.parent is None], *(e.children for e in elements)]
+    found = []
+    for family in families:
+        run = []
+        for child in [*family, None]:
+            n = numbers.get(id(child))
+            if child and not HEADING.fullmatch(child.kind) and BULLET.match(texts.get(n, '')):
+                run.append(n)
+                continue
+            if len(run) > 1:
+                found.append(run)
+            run = []
+    return sorted(found)
+
+
 def inspect(source):
     layout, kinds = stamp(source)
     with pikepdf.open(source) as pdf:
         elements = structure(pdf)
-        images, blocks, tables, links = [], [], [], []
+        images, blocks, tables, links, lists = [], [], [], [], []
 
-        def place(element):
-            page, box, text = layout.find(element.refs())
+        def place(element, refs=None):
+            page, box, text = layout.find(element.refs() if refs is None else refs)
             if page is None:
                 page = element.page
             return {'page': None if page is None else page + 1, 'box': None if page is None else layout.relative(page, box)}, text
@@ -543,10 +631,13 @@ def inspect(source):
                 where, text = place(element)
                 images.append({'id': i, **where, 'kind': element.kind, 'alt': description(element.node), 'text': text[:200],
                                'canHide': can_hide(element)})
-            elif HEADING.fullmatch(element.kind) or (element.kind == 'P' and not element.within({'Table', 'L', 'TOC', 'P'})):
+            elif is_text(element):
                 where, text = place(element)
                 if text:
-                    blocks.append({'id': i, **where, 'level': element.kind, 'text': text[:300]})
+                    blocks.append({'id': i, **where, 'level': element.kind, 'text': text[:300], 'canHide': can_hide(element)})
+            elif element.kind == 'L':
+                entries = [place(item, own_refs(item))[1][:120] for item in element.children if item.kind == 'LI']
+                lists.append({'id': i, **place(element)[0], 'nested': element.within({'L'}), 'count': len(entries), 'items': entries[:8]})
             elif element.kind == 'Table':
                 rows = [row for row in table_rows(element) if row]
                 if not rows:
@@ -557,6 +648,10 @@ def inspect(source):
                     'preview': [[place(cell)[1][:60] for cell in row[:6]] for row in rows[:4]],
                     'headerRow': all(map(is_header, rows[0])), 'headerColumn': all(is_header(row[0]) for row in rows),
                 })
+        texts = {block['id']: block['text'] for block in blocks}
+        joins = text_before(elements, texts)
+        for block in blocks:
+            block.update(joinTo=joins.get(block['id']), bullet=bool(BULLET.match(block['text'])))
         for key, number, annot in link_annotations(pdf):
             box = None
             text = ''
@@ -572,8 +667,33 @@ def inspect(source):
                           'address': str(action.get('/URI', ''))[:500] if isinstance(action, Dictionary) else ''})
         with pdf.open_metadata() as meta:
             title = str(meta.get('dc:title') or '')
-        return {'pages': len(pdf.pages), 'tagged': bool(elements), 'outline': has_outline(pdf), 'title': title, 'lang': str(pdf.Root.get('/Lang', '')),
+        return {'pages': len(pdf.pages), 'hasTags': bool(elements), 'outline': has_outline(pdf), 'title': title, 'lang': str(pdf.Root.get('/Lang', '')),
+                'lists': lists, 'maybeLists': look_like_lists(elements, texts), 'tagged': tagged(elements, place),
                 'images': images, 'blocks': blocks, 'tables': tables, 'links': links, 'untagged': untagged(layout, kinds, elements)}
+
+
+def pdf_version(pdf):
+    """The version in the file's first line, unless the document itself names a newer one."""
+    return max(pdf.pdf_version, str(pdf.Root.get('/Version', ''))[1:], key=lambda version: float(version) if re.fullmatch(r'\d\.\d', version) else 0)
+
+
+def about(source):
+    """What the PDF says about itself: its version, whether it has tags, and the standards it claims to follow."""
+    with pikepdf.open(source) as pdf:
+        claims = []
+        try:
+            with pdf.open_metadata() as meta:
+                part = str(meta.get('pdfuaid:part') or '').strip()
+                archive = meta.pdfa_status
+            if part in ('1', '2'):
+                claims.append(f'ua{part}')
+            if re.search(rb'declarations/wtpdf/?#accessibility', pdf.Root.Metadata.read_bytes(), re.I):
+                claims.append('wt1a')
+            if archive:
+                claims.append(f'PDF/A-{archive}')
+        except Exception:  # broken or missing metadata claims nothing
+            pass
+        return {'version': pdf_version(pdf), 'tagged': any(e.kind != 'Document' for e in structure(pdf)), 'claims': claims}
 
 
 def render(source, target, number):
@@ -647,6 +767,74 @@ def fix_list_items(pdf, elements):
         replace_kids(item.node, labels + [body])
         fixed += 1
     return fixed
+
+
+def undo_list(element):
+    """Turns a list into ordinary paragraphs. Lists inside it stay."""
+    def become(part, kind):
+        retag(part.node, kind)
+        part.kind = kind
+
+    become(element, 'Div')
+    if '/A' in element.node:
+        del element.node['/A']  # says how a list is numbered
+    for item in element.children:
+        if item.kind != 'LI':
+            if item.kind in ('Lbl', 'LBody', 'Caption'):
+                become(item, 'P')
+            continue
+        # A paragraph can't hold other blocks, so then every part gets its own place.
+        simple = not any(below.kind in BLOCKS - {'NonStruct'} for below in item.descend() if below is not item)
+        become(item, 'P' if simple else 'Div')
+        for part in item.children:
+            if part.kind == 'Lbl':
+                become(part, 'Span' if simple else 'P')
+            elif part.kind == 'LBody':
+                become(part, 'Span' if simple else 'Div' if any(child.kind in BLOCKS for child in part.children) else 'P')
+
+
+def join_texts(elements, joined, edited):
+    """Moves each text into the one before it. `joined` leads from an element's number to that of the text before it."""
+    for n in sorted(joined):
+        first = joined[n]
+        while first in joined and joined[first] < first:
+            first = joined[first]
+        target, element = elements[first] if first < n else None, elements[n]
+        between = [e for e in elements[first:n + 1] if e.parent is element.parent and e is not target] if target else []
+        if (not target or target.parent is not element.parent or not target.parent or not target.node.is_indirect or edited.get(first) == 'Artifact'
+                or any(not is_text(e) or not e.node.is_indirect for e in (target, *between))):
+            raise RepairError('One of the texts can’t be joined to the text before it.')
+        above = target.parent.node
+        moving = [e for e in between if any(same(kid, e.node) for kid in kids(above))]
+        replace_kids(above, [kid for kid in kids(above) if not any(same(kid, e.node) for e in moving)])
+        for e in moving:
+            retag(e.node, 'Span')
+            e.node.P = target.node
+        replace_kids(target.node, [*kids(target.node), *(e.node for e in moving)])
+
+
+def make_lists(pdf, elements, chosen):
+    """Turns paragraphs into list items. Those that follow each other, or an existing list, make one list."""
+    kinds = {e.node.objgen: e.kind for e in elements if e.node.is_indirect}
+    parents = {id(e.parent): e.parent for e in chosen}
+    for parent in parents.values():
+        above, items = parent.node if parent else pdf.Root.StructTreeRoot, []
+        wanted = [e for e in chosen if e.parent is parent]
+        for kid in kids(above):
+            element = next((e for e in wanted if same(kid, e.node)), None)
+            if element is None:
+                items.append(kid)
+                continue
+            last = items[-1] if items and isinstance(items[-1], Dictionary) else None
+            if last is None or not last.is_indirect or kinds.get(last.objgen, str(last.get('/S'))[1:]) != 'L':
+                last = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.L, P=element.node.P, K=Array([])))
+                items.append(last)
+            body = element.node
+            item = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.LI, P=last, K=Array([body])))
+            retag(body, 'LBody')
+            body.P = item
+            replace_kids(last, [*kids(last), item])
+        replace_kids(above, items)
 
 
 def can_hide(element):
@@ -782,17 +970,22 @@ def outline_entries(layout, elements):
         if HEADING.fullmatch(element.kind):
             page, box, text = layout.find(element.refs())
             if text and page is not None:
-                entries.append((int(element.kind[1:] or 1), text[:200], page, box))
+                entries.append((int(element.kind[1:] or 1), text[:200], page, box, element.node))
     return entries
 
 
 def make_outline(pdf, entries):
     """Bookmarks from the headings, nested by level."""
+    to_tags = float(pdf_version(pdf)) >= 2  # PDF/UA-2 wants bookmarks to lead to the heading's tag, which older PDFs don't know
     with pdf.open_outline() as outline:
         outline.root.clear()
         above = []
-        for level, text, page, box in entries:
-            item = pikepdf.OutlineItem(text, page, 'XYZ', top=box[3] if box else None)
+        for level, text, page, box, node in entries:
+            if to_tags and node.is_indirect:
+                place = [Name.XYZ, None, box[3] if box else None, None]
+                item = pikepdf.OutlineItem(text, action=Dictionary(S=Name.GoTo, D=Array([pdf.pages[page].obj, *place]), SD=Array([node, *place])))
+            else:
+                item = pikepdf.OutlineItem(text, page, 'XYZ', top=box[3] if box else None)
             while above and above[-1][0] >= level:
                 above.pop()
             (above[-1][1].children if above else outline.root).append(item)
@@ -801,7 +994,7 @@ def make_outline(pdf, entries):
 
 
 def set_scope(cell, scope):
-    cell.node.S = Name.TH
+    retag(cell.node, 'TH')
     attributes = table_attributes(cell.node)
     if attributes is None:
         attributes = Dictionary(O=Name.Table)
@@ -845,11 +1038,33 @@ def apply(pdf, source, edits):
             raise RepairError('Every link needs a description.')
         links[key].Contents = String(str(text).strip()[:500])
         renamed += 1
+    listed, dropped, joined = [], [], {}
     for key, level in edits.get('headings', {}).items():
-        element = pick(key, HEADING.pattern, 'P')
-        if not re.fullmatch(r'P|H[1-6]', str(level)):
+        element = pick(key, '.*')
+        if not is_text(element):
+            raise RepairError('These corrections don’t belong to this version. Reload the page and try again.')
+        if re.fullmatch(r'join:\d+', str(level)):
+            joined[int(key)] = int(level[5:])
+            continue
+        if not re.fullmatch(r'P|H[1-6]|LI|Artifact', str(level)):
             raise RepairError('Unknown heading level.')
-        element.node.S, element.kind = Name('/' + level), level
+        if level == 'LI':
+            if not element.node.is_indirect:
+                raise RepairError('One of the paragraphs can’t become a list item, because of the way this PDF is built.')
+            listed.append(element)
+        elif level == 'Artifact':
+            if not can_hide(element):
+                raise RepairError('One of the texts can’t be marked as decoration, because it contains a link or is used in several places.')
+            for page, mcid in element.refs():
+                hide.setdefault(page, set()).add(mcid)
+            dropped.append(element)
+        else:
+            retag(element.node, level)
+            element.kind = level
+    for key, mode in edits.get('lists', {}).items():
+        if mode != 'paragraphs':
+            raise RepairError('Unknown choice for a list.')
+        undo_list(pick(key, 'L'))
     for key, mode in edits.get('tables', {}).items():
         rows = [row for row in table_rows(pick(key, 'Table')) if row]
         if mode not in ('row', 'column', 'both') or not rows:
@@ -864,7 +1079,9 @@ def apply(pdf, source, edits):
 
     choices = read_choices(edits.get('untagged', []), len(pdf.pages))
     tagged, decorated = tag_untagged(pdf, source, elements, choices, hide)
-    for element in hidden:
+    join_texts(elements, joined, {int(key): level for key, level in edits.get('headings', {}).items()})
+    make_lists(pdf, elements, listed)
+    for element in hidden + dropped:
         for page, mcid in element.refs():
             set_owner(pdf, page, mcid, None)
         above = element.parent.node if element.parent else pdf.Root.StructTreeRoot
@@ -875,6 +1092,7 @@ def apply(pdf, source, edits):
         (len(hidden), 'image was marked as decoration', 'images were marked as decoration'),
         (renamed, 'link description was changed', 'link descriptions were changed'),
         (len(edits.get('headings', {})), 'heading or paragraph was changed', 'headings or paragraphs were changed'),
+        (len(edits.get('lists', {})), 'list was turned into paragraphs', 'lists were turned into paragraphs'),
         (len(edits.get('tables', {})), 'table was given header cells', 'tables were given header cells'),
         (tagged, 'piece of untagged content was tagged', 'pieces of untagged content were tagged'),
         (decorated, 'page had untagged content marked as decoration', 'pages had untagged content marked as decoration'),

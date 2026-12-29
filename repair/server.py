@@ -1,6 +1,6 @@
 """Private HTTP service around repair.py. Only the web container should reach it.
 
-POST /repair, /edit, /inspect or /page: one line of JSON with options, followed by the PDF.
+POST /repair, /edit, /inspect, /about or /page: one line of JSON with options, followed by the PDF.
 The answer is one line of JSON, followed by the new PDF or, for /page, a JPEG.
 """
 import json
@@ -19,7 +19,7 @@ TIMEOUT = 260  # below the web server's own limit
 WORK = pathlib.Path(tempfile.gettempdir()) / 'repair'
 # Repairs need a lot of memory; looking at a PDF shouldn't have to wait for them.
 heavy, light = threading.Semaphore(1), threading.Semaphore(2)
-SLOTS = {'/repair': heavy, '/edit': heavy, '/inspect': light, '/page': light}
+SLOTS = {'/repair': heavy, '/edit': heavy, '/inspect': light, '/about': light, '/page': light}
 MAX_OPTIONS = 2 * 1024 * 1024
 
 

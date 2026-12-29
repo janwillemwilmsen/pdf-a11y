@@ -4,6 +4,7 @@ Actions:
   repair   automatic fixes; option name is the original file name
   edit     corrections by a person: title, lang and those in review.py
   inspect  lists what a person can correct
+  about    tells the PDF's version and which standards it claims to follow
   page     draws one page as a JPEG; option page is its number
 
 A PDF that already has tags keeps them. Only a PDF without tags goes through Accessure, because
@@ -259,6 +260,7 @@ ACTIONS = {
     'repair': repair,
     'edit': edit,
     'inspect': lambda source, target, options: review.inspect(source),
+    'about': lambda source, target, options: review.about(source),
     'page': lambda source, target, options: review.render(source, target, int(options['page'])),
 }
 

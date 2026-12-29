@@ -191,6 +191,28 @@ function renderRepair(report, level, message, onNew) {
   return section;
 }
 
+const STANDARD_NAMES = { ua1: 'PDF/UA-1', ua2: 'PDF/UA-2', wt1a: 'WTPDF 1.0 Accessibility' };
+
+// The standard that suits this PDF: the one it claims to follow, or else the one for its version.
+const suitedTo = ({ claims, version }) => ['ua2', 'wt1a', 'ua1'].find((claim) => claims.includes(claim)) ?? (Number(version) >= 2 ? 'ua2' : 'ua1');
+
+function describePdf({ version, tagged, claims }) {
+  const names = claims.map((claim) => STANDARD_NAMES[claim] ?? claim);
+  return `This PDF: version ${version} · ${tagged ? 'has tags' : 'has no tags'} · ${names.length
+    ? `says it follows ${names.join(' and ')}` : 'doesn’t say which standard it follows'}`;
+}
+
+// Why another standard than the one just used would suit the PDF better, or null.
+function betterStandard({ about, profile }) {
+  const best = suitedTo(about);
+  if (best === profile) return null;
+  if (about.claims.includes(best)) {
+    return about.claims.includes(profile) ? null : { best, why: `This PDF says it follows ${STANDARD_NAMES[best]}, but it was checked against ${STANDARD_NAMES[profile]}.` };
+  }
+  if (best === 'ua1') return { best, why: `${STANDARD_NAMES[profile]} is only for PDF 2.0, so this file always fails it. PDF/UA-1 suits it better.` };
+  return profile === 'ua1' ? { best, why: 'This is a PDF 2.0 file. PDF/UA-1 is for older versions, so PDF/UA-2 suits it better.' } : null;
+}
+
 // Everything below the file name, for a new scan and for one from the history.
 // `level` is the heading level for the issue groups; `onNew` shows the scan that a repair or re-scan makes.
 export function renderReport(report, level, { config = {}, onNew }) {
@@ -204,6 +226,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
     el('p', { className: 'summary', textContent: summarise(report) }),
     el('p', { className: 'muted' }, 'Scanned ', formatDate(report.scannedAt),
       ` · ${report.profileLabel} · ${plural(report.passedRules, 'rule', 'rules')} passed · ${formatSize(report.size)}`),
+    report.about ? el('p', { className: 'muted', textContent: describePdf(report.about) }) : '',
     report.sourceUrl ? el('p', { className: 'muted source', textContent: `From ${report.sourceUrl}` }) : '',
   ];
   const download = el('button', { type: 'button', className: 'quiet', textContent: 'Download report (JSON)' });
@@ -241,6 +264,12 @@ export function renderReport(report, level, { config = {}, onNew }) {
       async () => onNew(await api(`/api/scans/${report.id}/rescan?profile=${standard.value}`, { method: 'POST' }))));
     rescan = el('div', { className: 'actions rescan' },
       el('label', { htmlFor: standard.id, textContent: 'Standard' }), standard, again);
+    const better = report.about && betterStandard(report);
+    if (better) {
+      standard.value = better.best;
+      nodes.push(el('p', { className: 'advice' }, el('strong', { textContent: 'Another standard suits this file better. ' }),
+        `${better.why} It is already chosen below: use Scan again.`));
+    }
   } else if (report.id) {
     actions.append(el('span', { className: 'muted', textContent: 'The PDF of this scan isn’t stored.' }));
   }

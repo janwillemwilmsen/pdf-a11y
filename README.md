@@ -47,8 +47,10 @@ The history is an SQLite database plus a folder with PDFs, both in the Docker vo
 
 - **Images**: write a description, or mark as decoration
 - **Headings**: change levels, turn paragraphs into headings and the other way round, and make the outline
+- **Lists**: turn wrong lists into paragraphs, and paragraphs that look like a list into one
 - **Tables**: say whether the first row or column holds the headers
 - **Links**: improve the descriptions
+- **Tagged content**: everything a screen reader reads, in reading order; change what a text is, with its place shown on the page
 - **Untagged content**: say what each piece is (decoration, paragraph, heading, list item or image), split or join pieces, and move them in the reading order. Decoration can be marked all at once
 - **Title and language**, and advice for issues that can't be solved here, such as fonts
 
@@ -60,6 +62,10 @@ Protected PDFs are refused, a digital signature isn't valid in the repaired copy
 
 - **PDF/UA-1**: the default, suitable for most PDFs.
 - **PDF/UA-2** and **WTPDF 1.0 Accessibility**: only for PDF 2.0 files; older files always fail these.
+
+The result also shows what the PDF says about itself: its version, whether it has tags, and which standard it claims to follow. Many PDFs claim none. If another standard suits the file better, the result says so. This needs the repair container.
+
+**Try to repair** and **Review and fix** work for all of these. They keep the PDF's version, so they can't turn an older PDF into a PDF/UA-2 file.
 
 Automated checks don't cover everything. A file that passes still needs a person to check that alternative text is meaningful, the reading order is logical and contrast is sufficient.
 

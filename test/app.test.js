@@ -229,6 +229,7 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const [options, ...pdf] = Buffer.concat(chunks).toString().split('\n');
+    if (req.url === '/about') return res.end(`${JSON.stringify({ version: '1.7', tagged: true, claims: ['ua1'], other: 'x' })}\n`);
     seen = { action: req.url, options: JSON.parse(options), pdf: pdf.join('\n') };
     res.statusCode = answer.error ? 422 : 200;
     res.end(`${JSON.stringify(answer)}\n${answer.error ? '' : '%PDF-1.7\nfixed'}`);
@@ -241,6 +242,7 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   const post = (path, body) => call(path, { method: 'POST', body: body && JSON.stringify(body) });
   const original = await (await call('/api/validate', { method: 'POST', body: '%PDF-original', headers: { 'X-File-Name': 'Verslag%20%C3%A9.pdf' } })).json();
   const at = `/api/scans/${original.id}`;
+  assert.deepEqual((await (await call(at)).json()).about, { version: '1.7', tagged: true, claims: ['ua1'] });
 
   assert.equal((await call(`${at}/repair`, { method: 'POST' }, 'u:wrong')).status, 401);
   assert.equal((await call(`${at}/repair`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
@@ -302,6 +304,7 @@ test('checking works without the repair service', async (t) => {
     const base = await listen(app);
     assert.equal((await (await fetch(`${base}/api/config`)).json()).repair, repair);
     const scan = await (await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-' })).json();
+    assert.deepEqual([scan.failedChecks, scan.about], [2, undefined]);
     assert.equal((await fetch(`${base}/api/scans/${scan.id}/repair`, { method: 'POST' })).status, status);
   }
 });

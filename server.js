@@ -90,7 +90,19 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     return profile;
   }
 
+  // What the PDF says about itself. Only extra information, so a result never has to wait long for it or fail without it.
+  async function aboutPdf(pdf) {
+    if (!repairUrl) return {};
+    try {
+      const { version, tagged, claims } = await callRepair(repairUrl, 'about', pdf, {}, 30_000);
+      return { about: { version, tagged, claims } };
+    } catch {
+      return {};
+    }
+  }
+
   async function check(pdf, profile, signal) {
+    const about = aboutPdf(pdf);
     const form = new FormData();
     form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'upload.pdf');
     const started = Date.now();
@@ -111,7 +123,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
         ? new HttpError(504, 'The check took too long and was stopped.')
         : new HttpError(502, 'The checker isn’t available. It may still be starting; try again in a moment.');
     }
-    return { ...normaliseReport(raw, profile), durationMs: Date.now() - started };
+    return { ...normaliseReport(raw, profile), durationMs: Date.now() - started, ...await about };
   }
 
   async function validate(req, res, url, source) {
@@ -207,8 +219,8 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
     if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
     if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
-    const { images, links, headings, tables, untagged, outline } = input;
-    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, headings, tables, untagged, outline }, (pdf, report, result) => {
+    const { images, links, headings, lists, tables, untagged, outline } = input;
+    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, headings, lists, tables, untagged, outline }, (pdf, report, result) => {
       const { repair: before } = scan;
       const merged = {
         ...before,
