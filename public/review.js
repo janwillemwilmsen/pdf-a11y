@@ -4,14 +4,19 @@ import { api, el, languageSelect, plural, runAction } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('id') ?? '';
-const edits = { images: {}, links: {}, headings: {}, tables: {}, untagged: new Map() };
+const edits = { images: {}, links: {}, headings: {}, tables: {} };
 const LEVELS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'];
 const KINDS = {
-  shapes: ['Lines, shapes and backgrounds', 'Usually decoration.'],
-  graphics: ['Pictures and drawn graphics', 'Check whether they carry information. If so, tag them in the source document or a PDF editor instead.'],
-  text: ['Text', 'Often loose spaces, numbers or bullets. If it is real text, tag it in the source document or a PDF editor instead.'],
+  shapes: 'lines, shapes and backgrounds',
+  blank: 'spaces and invisible content',
+  graphics: 'pictures and blocks',
+  mixed: 'blocks with decoration inside',
+  text: 'text',
 };
+const ROLES = [['Artifact', 'Decoration'], ['P', 'Paragraph'], ...LEVELS.map((level) => [level, `Heading ${level[1]}`]), ['LI', 'List item'], ['Figure', 'Image']];
 let scan, items, shownPage, counter = 0;
+let loosePages = []; // untagged content per page, see `readLoose`
+let onPage; // called when another page is shown
 let saved = false;
 
 const newId = () => `field-${++counter}`;
@@ -29,6 +34,7 @@ function show(page, boxes = []) {
     $('page-title').textContent = `Page ${page} of ${items.pages}`;
     $('previous').setAttribute('aria-disabled', String(page === 1));
     $('next').setAttribute('aria-disabled', String(page === items.pages));
+    onPage?.();
   }
   // With many places, colouring them in would hide the page.
   $('marks').classList.toggle('outlined', boxes.length > 1);
@@ -64,7 +70,7 @@ function entry(item, title, ...content) {
 function count() {
   const { title, lang } = edits;
   return ['images', 'links', 'headings', 'tables'].reduce((sum, kind) => sum + Object.keys(edits[kind]).length, 0)
-    + edits.untagged.size + (title !== undefined) + (lang !== undefined) + (edits.outline ? 1 : 0);
+    + loosePages.flatMap((page) => page.pieces).filter((piece) => piece.as).length + (title !== undefined) + (lang !== undefined) + (edits.outline ? 1 : 0);
 }
 
 function changed() {
@@ -232,38 +238,170 @@ function tablesPanel() {
   ];
 }
 
-const groupKey = ({ page, kind }) => `${page} ${kind}`;
+// ---- Untagged content ----
+
+// Each page gets its pieces in `order`: the reading order, together with the existing tags (`anchor`) on that page.
+// A piece is one or more parts, the smallest things that can be chosen.
+function readLoose() {
+  return items.untagged.map(({ page, parts, groups, anchors }) => {
+    const pieces = groups.map(({ parts: ids, slot }) => ({ ...makePiece(page, ids.map((part) => ({ part, ...parts[part] }))), slot }));
+    const top = ({ boxes }) => Math.min(1, ...boxes.map((box) => box[1]));
+    pieces.sort((a, b) => top(a) - top(b));
+    const order = [...Array(anchors.length + 1).keys()].flatMap((slot) => [
+      ...(slot ? [{ anchor: anchors[slot - 1] }] : []), ...pieces.filter((piece) => piece.slot === slot)]);
+    return { page, order, get pieces() { return this.order.filter((item) => !item.anchor); } };
+  });
+}
+
+function makePiece(page, parts, as = '', alt = '') {
+  return { page, parts, as, alt, boxes: parts.map((part) => part.box).filter(Boolean),
+    kind: ['mixed', 'text', 'graphics', 'shapes', 'blank'].find((kind) => parts.some((part) => part.kind === kind)),
+    text: parts.map((part) => part.text).filter(Boolean).join(' ') };
+}
+
+function looseChoices() {
+  return loosePages.flatMap(({ page, order }) => {
+    let slot = 0;
+    return order.flatMap((item) => {
+      if (item.anchor) slot++;
+      return item.as ? [{ page, slot, as: item.as, alt: item.as === 'Figure' ? item.alt.trim() : '', parts: item.parts.map(({ part }) => part) }] : [];
+    });
+  });
+}
+
+const short = (text) => (text.length > 60 ? `${text.slice(0, 60)}…` : text);
+const canTag = ({ kind }) => kind !== 'blank' && kind !== 'mixed';
+const isTagged = (item) => item.anchor || (item.as && item.as !== 'Artifact');
+const TAG_NAMES = { Table: 'a table', L: 'a list', Figure: 'an image', TOC: 'the table of contents' };
+const nameOf = ({ anchor, text, kind }) => (anchor ? (anchor.text ? `“${short(anchor.text)}”` : TAG_NAMES[anchor.kind] ?? 'other content')
+  : text ? `“${short(text)}”` : kind === 'shapes' ? 'the shapes' : 'the image');
+
+function pieceTitle({ kind, text, parts }) {
+  const count = parts.reduce((sum, part) => sum + part.count, 0);
+  if (kind === 'blank') return 'Only spaces or nothing visible';
+  if (kind === 'text') return `Text: “${text.length > 200 ? `${text.slice(0, 200)}…` : text}”`;
+  if (kind === 'shapes') return count === 1 ? 'Line, shape or background' : `${count} lines or shapes`;
+  return text ? `Block with text: “${short(text)}”` : 'Picture or block';
+}
 
 function untaggedPanel() {
-  if (!items.untagged.length) return [paragraph('', 'All content is tagged or marked as decoration.')];
-  return [
-    paragraph('', 'This content isn’t in the tags, so screen readers may skip or misread it. Look at it on the page. If it is decoration, mark it as such.'),
-    ...Object.entries(KINDS).flatMap(([kind, [label, hint]]) => {
-      const groups = items.untagged.filter((group) => group.kind === kind);
-      if (!groups.length) return [];
-      const boxes = [];
-      const everything = el('input', { type: 'checkbox', id: newId() });
-      const sync = () => {
-        for (const [group, box] of boxes) box.checked = edits.untagged.has(groupKey(group));
-        everything.checked = boxes.every(([, box]) => box.checked);
-        changed();
+  if (!loosePages.length) return [paragraph('', 'All content is tagged or marked as decoration.')];
+  const pages = el('select', { id: newId() });
+  const list = el('ul', { className: 'entries' });
+  const bulk = el('div');
+  const everywhere = el('div', { className: 'choice' }, 'Mark as decoration on every page:');
+  const here = () => loosePages.find(({ page }) => page === shownPage);
+  const say = (text) => { $('message').textContent = text; };
+
+  function refresh() {
+    changed();
+    const open = (page) => page.pieces.filter((piece) => !piece.as).length;
+    const current = here();
+    pages.replaceChildren(...(current ? [] : [el('option', { value: '', textContent: `Page ${shownPage} (no untagged content)` })]),
+      ...loosePages.map((page) => el('option', { value: page.page, textContent: `Page ${page.page} (${open(page) ? `${open(page)} to do` : 'done'})` })));
+    pages.value = current ? shownPage : '';
+    for (const button of bulk.querySelectorAll('button')) button.hidden = !button.targets().length;
+    everywhere.hidden = [...everywhere.querySelectorAll('button')].every((button) => button.hidden);
+  }
+
+  function draw(focus) {
+    const { order = [], pieces = [] } = here() ?? {};
+    let focused;
+    list.replaceChildren(...pieces.map((piece, i) => {
+      const next = pieces[i + 1];
+      const title = pieceTitle(piece);
+      const role = el('select', { id: newId() }, el('option', { value: '', textContent: 'Choose…' }),
+        ...(canTag(piece) ? ROLES : ROLES.slice(0, 1)).map(([value, textContent]) => el('option', { value, textContent })));
+      role.value = piece.as;
+      role.addEventListener('change', () => { piece.as = role.value; refresh(); draw({ piece, on: 'role' }); });
+      const button = (on, textContent, action, off = false) => {
+        const node = el('button', { type: 'button', className: 'quiet', textContent });
+        node.setAttribute('aria-label', `${textContent}: ${title}`);
+        node.setAttribute('aria-disabled', String(off));
+        node.addEventListener('click', () => { if (!off) action(); });
+        if (focus?.piece === piece && focus.on === on) focused = node;
+        return node;
       };
-      const mark = (group, on) => (on ? edits.untagged.set(groupKey(group), { page: group.page, kind }) : edits.untagged.delete(groupKey(group)));
-      const list = el('ul', { className: 'entries' }, ...groups.map((group) => {
-        const box = el('input', { type: 'checkbox', id: newId() });
-        boxes.push([group, box]);
-        box.addEventListener('change', () => { mark(group, box.checked); sync(); });
-        return entry(group, `Page ${group.page}: ${plural(group.count, 'element', 'elements')}`,
-          kind === 'text' ? paragraph('muted source', group.text ? `“${group.text}”` : 'Only spaces') : null,
-          el('div', { className: 'check' }, box, el('label', { htmlFor: box.id, textContent: 'Mark as decoration' })));
-      }));
-      everything.addEventListener('change', () => { for (const group of groups) mark(group, everything.checked); sync(); });
-      const nodes = [el('h3', { textContent: label }), paragraph('muted', hint),
-        groups.length > 1 ? el('div', { className: 'check' }, everything, el('label', { htmlFor: everything.id, textContent: `Mark all as decoration, on ${plural(groups.length, 'page', 'pages')}` })) : '',
-        list];
-      sync();
-      return nodes;
-    }),
+      if (focus?.piece === piece && focus.on === 'role') focused = role;
+
+      const at = order.indexOf(piece);
+      const before = order.slice(0, at).findLastIndex(isTagged);
+      const after = order.findIndex((item, n) => n > at && isTagged(item));
+      const move = (to, on) => {
+        order.splice(at, 1);
+        order.splice(to, 0, piece);
+        refresh();
+        draw({ piece, on });
+        const above = order.slice(0, to).findLast(isTagged);
+        say(above ? `Now read after ${nameOf(above)}.` : 'Now read first on this page.');
+      };
+      const replace = (removed, made) => {
+        order.splice(at, 1, ...made);
+        for (const item of removed) order.splice(order.indexOf(item), 1);
+        refresh();
+        draw({ piece: made[0], on: 'role' });
+        show(piece.page, made[0].boxes);
+      };
+
+      const alt = el('textarea', { id: newId(), rows: 2, maxLength: 2000, value: piece.alt });
+      alt.addEventListener('input', () => { piece.alt = alt.value; });
+      return entry(piece, title,
+        el('div', { className: 'choice' }, el('label', { htmlFor: role.id, textContent: 'This is' }), role,
+          piece.parts.length > 1 ? button('split', piece.kind === 'text' ? 'Split into lines' : 'Split', () => {
+            replace([], piece.parts.map((part) => makePiece(piece.page, [part], piece.as)));
+            say(`Split into ${piece.parts.length}.`);
+          }) : '',
+          next && canTag(piece) && canTag(next) ? button('join', 'Join with the next', () => {
+            replace([next], [makePiece(piece.page, [...piece.parts, ...next.parts], piece.as, [piece.alt, next.alt].filter(Boolean).join(' '))]);
+            say('Joined.');
+          }) : ''),
+        piece.as === 'Figure' ? el('div', {}, el('label', { htmlFor: alt.id, textContent: 'Description: what does it tell the reader?' }), alt) : null,
+        isTagged(piece) ? el('div', { className: 'choice' },
+          el('span', { textContent: before < 0 ? 'Read first on this page.' : `Read after ${nameOf(order[before])}.` }),
+          button('up', 'Earlier', () => move(before, 'up'), before < 0),
+          button('down', 'Later', () => move(after, 'down'), after < 0)) : null);
+    }));
+    if (!pieces.length) list.append(el('li', { textContent: 'This page has no untagged content.' }));
+    focused?.focus();
+  }
+
+  const mark = (label, targets) => {
+    const node = el('button', { type: 'button', className: 'quiet', textContent: label });
+    node.targets = targets;
+    node.addEventListener('click', () => {
+      const found = targets();
+      for (const piece of found) piece.as = 'Artifact';
+      refresh();
+      draw();
+      // The button is gone now, so keyboard users go on from the list of pages.
+      pages.focus();
+      say(`${plural(found.length, 'item', 'items')} marked as decoration.`);
+    });
+    return node;
+  };
+  bulk.append(mark('Mark the rest of this page as decoration', () => (here()?.pieces ?? []).filter((piece) => !piece.as)));
+  for (const [kind, label] of Object.entries(KINDS)) {
+    const targets = () => loosePages.flatMap((page) => page.pieces).filter((piece) => !piece.as && piece.kind === kind);
+    if (!targets().length) continue;
+    const button = mark(label[0].toUpperCase() + label.slice(1), targets);
+    button.setAttribute('aria-label', `${button.textContent}: mark as decoration on every page`);
+    everywhere.append(button);
+  }
+
+  bulk.append(everywhere);
+
+  const showAll = () => show(shownPage, here()?.pieces.flatMap((piece) => piece.boxes));
+  pages.addEventListener('change', () => { if (pages.value) { show(Number(pages.value)); showAll(); } });
+  if (!here()) show((loosePages.find((page) => page.pieces.some((piece) => !piece.as)) ?? loosePages[0]).page);
+  onPage = () => { refresh(); draw(); };
+  onPage();
+  showAll();
+  return [
+    paragraph('', 'This content isn’t in the tags, so screen readers may skip or misread it. Say what each piece is. Lines, backgrounds and repeated page numbers are usually decoration.'),
+    el('div', { className: 'choice' }, el('label', { htmlFor: pages.id, textContent: 'Show' }), pages),
+    bulk,
+    list,
+    paragraph('muted', 'List items that follow each other become one list. A block is stored in the PDF as one whole, so it can’t be split.'),
   ];
 }
 
@@ -307,23 +445,24 @@ const tabs = [
   ['Headings', headingsPanel, () => skipped().size],
   ['Tables', tablesPanel, () => items.tables.filter((table) => noHeaders(table) && !edits.tables[table.id]).length],
   ['Links', linksPanel, () => items.links.filter((link) => weakLink(link) && !edits.links[link.id]).length],
-  ['Untagged content', untaggedPanel, () => items.untagged.length - edits.untagged.size],
+  ['Untagged content', untaggedPanel, () => loosePages.flatMap((page) => page.pieces).filter((piece) => !piece.as).length],
   ['Title and language', detailsPanel, () => guess('title') + guess('lang')],
   ['Other issues', otherPanel, () => otherIssues().length],
 ].map(([label, draw, open]) => ({ label, draw, open, button: el('button', { type: 'button', className: 'quiet' }) }));
 
 function openTab(tab) {
   for (const { button } of tabs) button.setAttribute('aria-pressed', String(button === tab.button));
+  onPage = undefined;
   $('panel').replaceChildren(el('h2', { textContent: tab.label }), ...tab.draw());
 }
 
 $('save').addEventListener('click', () => runAction($('save'), $('message'), 'Saving and scanning…', async () => {
   if (!count()) throw new Error('There are no corrections to save yet.');
-  const { title = items.title, lang = items.lang, untagged, ...rest } = edits;
+  const { title = items.title, lang = items.lang, ...rest } = edits;
   const made = await api(`/api/scans/${id}/edits`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...rest, title, lang, untagged: [...untagged.values()] }),
+    body: JSON.stringify({ ...rest, title, lang, untagged: looseChoices() }),
   });
   saved = true;
   location.href = `/scan?id=${made.id}`;
@@ -332,6 +471,7 @@ $('save').addEventListener('click', () => runAction($('save'), $('message'), 'Sa
 try {
   $('back').href = `/scan?id=${encodeURIComponent(id)}`;
   ({ scan, items } = await api(`/api/scans/${encodeURIComponent(id)}/review`));
+  loosePages = readLoose();
   $('name').textContent = `Review and fix: ${scan.name}`;
   document.title = `Review and fix: ${scan.name} – PDF accessibility checker`;
   $('tabs').append(...tabs.map((tab) => tab.button));
@@ -339,7 +479,7 @@ try {
   $('review').hidden = false;
   $('status').textContent = items.tagged
     ? 'The numbers show what still needs attention. Saving makes a new version; this one stays in the history.'
-    : 'This PDF has no tags, so only its title and language can be corrected here.';
+    : 'This PDF has no tags, so only its title and language can be corrected here, and loose content tagged by hand.';
   show(1);
   changed();
   openTab(tabs.find((tab) => tab.open()) ?? tabs[0]);

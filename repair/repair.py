@@ -246,7 +246,7 @@ def edit(source, target, options):
     doc = pdfium.PdfDocument(source)
     with pikepdf.open(source) as pdf:
         title, lang = set_title_and_language(pdf, doc, options)
-        changes, rewritten = review.apply(pdf, review.Layout(doc), options)
+        changes, rewritten = review.apply(pdf, source, options)
         images = review.images_without_description(structure(pdf))
         pdf.save(target)
     # Only rewritten pages can look different, and comparing is slow.

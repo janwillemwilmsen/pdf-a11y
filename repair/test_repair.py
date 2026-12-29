@@ -182,20 +182,23 @@ class ReviewTest(unittest.TestCase):
             self.assertAlmostEqual(value, expected, 2)
         self.assertEqual(seen['tables'][0]['preview'], [['Name', 'Age'], ['Ann', '41']])
         self.assertEqual((seen['links'][0]['text'], seen['links'][0]['description']), ('Some text', 'x'))
-        self.assertEqual([(g['kind'], g['count'], g['text']) for g in seen['untagged']], [('shapes', 1, ''), ('text', 1, 'loose')])
+        page, = seen['untagged']
+        self.assertEqual([(p['kind'], p['count'], p['text']) for p in page['parts']], [('shapes', 1, ''), ('text', 1, 'loose')])
+        self.assertEqual(page['groups'][1], {'parts': [1], 'slot': 5})  # below everything else
+        self.assertEqual([a['kind'] for a in page['anchors']], ['H2', 'P', 'Figure', 'Table', 'L'])
 
     def test_corrections_are_applied(self):
         heading, paragraph = (str(b['id']) for b in self.seen['blocks'])
         result, after = self.edit(
             images={str(self.seen['images'][0]['id']): {'decoration': True}}, links={'0-0': 'Read more'},
             headings={heading: 'H1', paragraph: 'H2'}, tables={str(self.seen['tables'][0]['id']): 'row'},
-            untagged=[{'page': 1, 'kind': 'shapes'}], outline=True)
+            untagged=[{'page': 1, 'parts': [0], 'as': 'Artifact'}], outline=True)
         self.assertTrue(result['sameLook'])
         self.assertEqual(result['imagesWithout'], 0)
         self.assertEqual([b['level'] for b in after['blocks']], ['H1', 'H2'])
         self.assertEqual((after['images'], after['links'][0]['description']), ([], 'Read more'))
         self.assertEqual((after['tables'][0]['headerRow'], after['tables'][0]['headerColumn']), (True, False))
-        self.assertEqual([g['kind'] for g in after['untagged']], ['text'])
+        self.assertEqual([p['kind'] for p in after['untagged'][0]['parts']], ['text'])
         with pikepdf.open(self.target) as pdf, pdf.open_outline() as outline:
             self.assertEqual([(i.title, [c.title for c in i.children]) for i in outline.root], [('Title here', ['Some text'])])
             self.assertIsNone(pdf.Root.StructTreeRoot.ParentTree.Nums[1][2])
@@ -213,9 +216,61 @@ class ReviewTest(unittest.TestCase):
     def test_wrong_corrections_are_refused(self):
         heading = str(self.seen['blocks'][0]['id'])
         for edits in ({'images': {heading: {'alt': 'x'}}}, {'images': {'999': {'alt': 'x'}}}, {'headings': {heading: 'Table'}},
-                      {'links': {'0-0': ' '}}, {'links': {'5-5': 'x'}}, {'untagged': [{'page': 9, 'kind': 'text'}]}):
+                      {'links': {'0-0': ' '}}, {'links': {'5-5': 'x'}}, {'untagged': [{'page': 9, 'parts': [0], 'as': 'P'}]},
+                      {'untagged': [{'page': 1, 'parts': [0], 'as': 'Table'}]}, {'untagged': [{'page': 1, 'parts': [7], 'as': 'P'}]},
+                      {'untagged': [{'page': 1, 'parts': [0], 'as': 'P', 'slot': 6}]}, {'untagged': [{'page': 1, 'parts': [0, 0], 'as': 'P'}]}):
             with self.assertRaises(repair.RepairError):
                 self.edit(**edits)
+
+    def test_untagged_content_gets_tags(self):
+        result, after = self.edit(untagged=[
+            {'page': 1, 'parts': [1], 'as': 'H3', 'slot': 1}, {'page': 1, 'parts': [0], 'as': 'Figure', 'alt': 'Grijs vlak', 'slot': 1}], outline=True)
+        self.assertTrue(result['sameLook'])
+        self.assertEqual(after['untagged'], [])
+        self.assertEqual([(b['level'], b['text']) for b in after['blocks']], [('H2', 'Title here'), ('H3', 'loose'), ('P', 'Some text')])
+        self.assertEqual([i['alt'] for i in after['images']], ['Grijs vlak', ''])
+        with pikepdf.open(self.target) as pdf, pdf.open_outline() as outline:
+            self.assertEqual([(i.title, [c.title for c in i.children]) for i in outline.root], [('Title here', ['loose'])])
+            owners = pdf.Root.StructTreeRoot.ParentTree.Nums[1]
+            self.assertEqual([str(owners[n].S) for n in (0, 8, 9)], ['/Kop', '/H3', '/Figure'])
+            self.assertEqual([int(n) for n in owners[8].K], [8])
+
+    def loose_page(self, content):
+        pdf = pikepdf.new()
+        page = pdf.add_blank_page(page_size=(600, 800))
+        page.obj.Resources = Dictionary(Font=Dictionary(F1=pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))))
+        page.obj.Contents = pdf.make_stream(content.encode())
+        pdf.save(self.source)
+        return review.inspect(self.source)['untagged'][0]
+
+    def test_text_is_grouped_and_becomes_one_list(self):
+        page = self.loose_page('BT /F1 12 Tf 40 700 Td (First ) Tj 30 0 Td (line) Tj -30 -14 Td (second line) Tj 0 -40 Td (- one) Tj 0 -14 Td (- two) Tj 0 -14 Td (  ) Tj ET')
+        self.assertEqual([(p['kind'], p['text'], p['count']) for p in page['parts']],
+                         [('text', 'First line', 2), ('text', 'second line', 1), ('text', '- one', 1), ('text', '- two', 1), ('blank', '', 1)])
+        self.assertEqual([g['parts'] for g in page['groups']], [[0, 1], [2], [3], [4]])
+        # This PDF had no tags at all, so it also gets a structure.
+        result, after = self.edit(untagged=[{'page': 1, 'parts': p, 'as': kind} for p, kind in (([0, 1], 'P'), ([2], 'LI'), ([3], 'LI'), ([4], 'Artifact'))])
+        self.assertEqual((result['sameLook'], after['untagged']), (True, []))
+        with pikepdf.open(self.target) as pdf:
+            elements = review.structure(pdf)
+            self.assertEqual([e.kind for e in elements], ['Document', 'P', 'L', 'LI', 'LBody', 'LI', 'LBody'])
+            self.assertEqual(len(elements[1].content), 1)  # pieces that follow each other share a number
+            self.assertTrue(all(review.same(e.node.P, e.parent.node) for e in elements[1:]))
+
+    def test_blocks_are_judged_by_their_contents(self):
+        self.loose_page('/A Do /B Do /C Do')
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            forms = [pdf.make_stream(c, Type=Name.XObject, Subtype=Name.Form, BBox=Array([0, 0, 99, 99])) for c in (
+                b'/Artifact BMC 0 0 9 9 re f EMC', b'/Artifact BMC 0 0 9 9 re f EMC 0 9 9 9 re f', b'0 0 9 9 re f')]
+            pdf.pages[0].obj.Resources.XObject = Dictionary(A=forms[0], B=forms[1], C=forms[2])
+            pdf.save(self.source)
+        self.assertEqual([p['kind'] for p in review.inspect(self.source)['untagged'][0]['parts']], ['mixed', 'graphics'])
+        with self.assertRaises(repair.RepairError):
+            self.edit(untagged=[{'page': 1, 'parts': [0], 'as': 'P'}])
+
+    def test_shapes_near_each_other_are_grouped(self):
+        page = self.loose_page('0 0 600 800 re f 40 600 20 20 re f 62 600 20 40 re f 400 100 20 20 re f')
+        self.assertEqual([len(g['parts']) for g in page['groups']], [1, 2, 1])
 
     def test_page_picture(self):
         review.render(self.source, self.target, 1)

@@ -49,10 +49,10 @@ The history is an SQLite database plus a folder with PDFs, both in the Docker vo
 - **Headings**: change levels, turn paragraphs into headings and the other way round, and make the outline
 - **Tables**: say whether the first row or column holds the headers
 - **Links**: improve the descriptions
-- **Untagged content**: mark lines, shapes and backgrounds as decoration, per page or all at once
+- **Untagged content**: say what each piece is (decoration, paragraph, heading, list item or image), split or join pieces, and move them in the reading order. Decoration can be marked all at once
 - **Title and language**, and advice for issues that can't be solved here, such as fonts
 
-Saving makes a new version and scans it. It can't change the reading order, build tables or add tags to real text; use the source document or a PDF editor for that.
+Saving makes a new version and scans it. It can't change the reading order of content that already had tags, or build tables; use the source document or a PDF editor for that.
 
 Protected PDFs are refused, a digital signature isn't valid in the repaired copy, and a scan without text needs text recognition (OCR) first. Repairs run one at a time and take from a few seconds to a few minutes.
 

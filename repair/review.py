@@ -4,18 +4,26 @@ An element's id is its position in document order. That works because a stored P
 corrections always make a new file.
 """
 import ctypes
+import io
+import math
 import re
 
 import pikepdf
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
-from pikepdf import Array, Dictionary, Name, Operator, String
+from pikepdf import Array, ContentStreamInstruction, Dictionary, Name, Operator, String
 
 HEADING = re.compile(r'H[1-6]?')
 STANDARD = {'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Figure', 'Formula', 'Table', 'TR', 'TH', 'TD', 'L', 'LI', 'Lbl', 'LBody', 'TOC', 'Link'}
 SHAPES = {'f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*', 'sh'}
 PATH = {'m', 'l', 'c', 'v', 'y', 'h', 're', 'W', 'W*'}
 TEXT = {'Tj', 'TJ', "'", '"'}
+# Settings between two pieces of content that don't stop them from sharing one mark.
+SETTINGS = {'Td', 'TD', 'Tm', 'T*', 'Tc', 'Tw', 'Tz', 'TL', 'Tf', 'Tr', 'Ts', 'g', 'G', 'rg', 'RG', 'k', 'K', 'cs', 'CS', 'sc', 'SC', 'scn', 'SCN',
+            'gs', 'w', 'J', 'j', 'M', 'd', 'ri', 'i'}
+# Tags that only group other tags, so new tags can go between their parts.
+CONTAINERS = {'Document', 'DocumentFragment', 'Part', 'Art', 'Sect', 'Div', 'Aside', 'BlockQuote', 'NonStruct'}
+LOOSE = 1_000_000  # numbers from here on stand for untagged content, see `stamp`
 
 
 class RepairError(Exception):
@@ -108,24 +116,35 @@ def images_without_description(elements):
 
 # ---- Positions and text ----
 
-def is_marked(obj):
-    if raw.FPDFPageObj_GetMarkedContentID(obj.raw) >= 0:
-        return True
-    for i in range(max(raw.FPDFPageObj_CountMarks(obj.raw), 0)):
-        size = ctypes.c_ulong()
-        buffer = ctypes.create_string_buffer(64)
-        mark = raw.FPDFPageObj_GetMark(obj.raw, i)
-        raw.FPDFPageObjMark_GetName(mark, ctypes.cast(buffer, ctypes.POINTER(raw.FPDF_WCHAR)), 64, size)
-        if buffer.raw[:size.value].decode('utf-16-le', 'ignore').rstrip('\0') == 'Artifact':
-            return True
-    return False
+def inside(form):
+    """The objects in a reused block, including those in blocks inside it."""
+    for i in range(max(raw.FPDFFormObj_CountObjects(form), 0)):
+        obj = raw.FPDFFormObj_GetObject(form, i)
+        if raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_FORM:
+            yield from inside(obj)
+        else:
+            yield obj
 
 
-def object_text(obj, textpage):
-    size = raw.FPDFTextObj_GetText(obj.raw, textpage.raw, None, 0)
+def object_text(obj, textpage, starts):
+    kind = raw.FPDFPageObj_GetType(obj)
+    if kind == raw.FPDF_PAGEOBJ_FORM:
+        return ''.join(object_text(part, textpage, starts) for part in inside(obj))
+    if kind != raw.FPDF_PAGEOBJ_TEXT:
+        return ''
+    size = raw.FPDFTextObj_GetText(obj, textpage.raw, None, 0)
     buffer = ctypes.create_string_buffer(size + 2)
-    raw.FPDFTextObj_GetText(obj.raw, textpage.raw, ctypes.cast(buffer, ctypes.POINTER(raw.FPDF_WCHAR)), size)
-    return buffer.raw[:size].decode('utf-16-le', 'ignore').rstrip('\0')
+    raw.FPDFTextObj_GetText(obj, textpage.raw, ctypes.cast(buffer, ctypes.POINTER(raw.FPDF_WCHAR)), size)
+    text = buffer.raw[:size].decode('utf-16-le', 'ignore').rstrip('\0')
+    return ' ' + text if text and address(obj) in starts else text
+
+
+def text_line(obj):
+    """Height of the baseline and size of the letters."""
+    size = ctypes.c_float()
+    raw.FPDFTextObj_GetFontSize(obj.raw, size)
+    matrix = obj.get_matrix()
+    return matrix.f, abs(size.value) * math.hypot(matrix.c, matrix.d)
 
 
 def address(pointer):
@@ -164,18 +183,16 @@ class Layout:
         if index not in self.cache:
             page = self.doc[index]
             textpage = page.get_textpage()
-            marked, loose, starts = {}, [], objects_after_space(textpage)
+            marked, loose, starts = {}, {}, objects_after_space(textpage)
             for obj in page.get_objects(max_depth=1):
                 box = obj.get_bounds()
-                text = object_text(obj, textpage) if obj.type == raw.FPDF_PAGEOBJ_TEXT else ''
-                if text and address(obj.raw) in starts:
-                    text = ' ' + text
+                text = object_text(obj.raw, textpage, starts)
                 mcid = raw.FPDFPageObj_GetMarkedContentID(obj.raw)
-                if mcid >= 0:
+                if mcid >= LOOSE:
+                    line = text_line(obj) if obj.type == raw.FPDF_PAGEOBJ_TEXT else None
+                    loose.setdefault(mcid - LOOSE, []).append((box, text, line))
+                elif mcid >= 0:
                     marked.setdefault(mcid, []).append((box, text))
-                elif not is_marked(obj):
-                    kind = {raw.FPDF_PAGEOBJ_TEXT: 'text', raw.FPDF_PAGEOBJ_PATH: 'shapes', raw.FPDF_PAGEOBJ_SHADING: 'shapes'}.get(obj.type, 'graphics')
-                    loose.append((kind, box, text))
             self.cache[index] = (page, marked, loose)
         return self.cache[index]
 
@@ -190,6 +207,14 @@ class Layout:
                 text += words
             text += ' ' if box is None else ''
         return page, box, clean(text)
+
+    def area(self, index, refs):
+        """The box of a piece of content on one page."""
+        box = None
+        for page, mcid in refs:
+            for part, _ in self.page(index)[1].get(mcid, []) if page == index else []:
+                box = union(box, part)
+        return box
 
     def relative(self, index, box):
         """The box as x, y, width and height in fractions of the page as shown, so rotation and cropping are included."""
@@ -235,7 +260,7 @@ def is_header(cell):
     return cell.kind == 'TH' and '/Scope' in (table_attributes(cell.node) or {})
 
 
-def link_annotations(pdf, layout):
+def link_annotations(pdf):
     for number, page in enumerate(pdf.pages):
         annots = page.get('/Annots')
         for i, annot in enumerate(annots if isinstance(annots, Array) else []):
@@ -243,22 +268,266 @@ def link_annotations(pdf, layout):
                 yield f'{number}-{i}', number, annot
 
 
-def untagged(pdf, layout):
+# ---- Untagged content ----
+
+def block_kind(block, resources, seen=()):
+    """What to do with a reused block or picture without tags of its own: None if its contents are already decoration,
+    'mixed' if only some are (it can then only be decoration as a whole), and otherwise 'graphics'."""
+    if not isinstance(block, pikepdf.Stream) or block.get('/Subtype') != Name.Form:
+        return 'graphics'
+    if '/StructParents' in block or block.objgen in seen:
+        return None
+    resources = block.get('/Resources', resources)
+    xobjects = resources.get('/XObject', Dictionary())
+    found, stack = set(), []
+    for step in pikepdf.parse_content_stream(block):
+        operator = str(step.operator)
+        if operator in ('BMC', 'BDC'):
+            stack.append(str(step.operands[0]) == '/Artifact')
+        elif operator == 'EMC' and stack:
+            stack.pop()
+        elif operator in SHAPES or operator in TEXT or operator in ('INLINE IMAGE', 'Do'):
+            if any(stack):
+                found.add('decoration')
+            elif operator == 'Do':
+                found.add(block_kind(xobjects.get(str(step.operands[0])), resources, (*seen, block.objgen)))
+            else:
+                found.add('graphics')
+    found.discard(None)
+    if 'mixed' in found or found == {'decoration', 'graphics'}:
+        return 'mixed'
+    return 'graphics' if found == {'graphics'} else None
+
+
+class Content:
+    """The drawing steps of a page. `loose` holds the kind, first and last step of each untagged piece."""
+
+    def __init__(self, page):
+        self.page, self.steps, self.loose, self.marks = page, list(pikepdf.parse_content_stream(page)), [], {}
+        resources = page.get('/Resources', Dictionary())
+        properties = resources.get('/Properties', Dictionary())
+        xobjects = resources.get('/XObject', Dictionary())
+        stack, path, blocks = [], None, {}
+        for i, step in enumerate(self.steps):
+            operator = str(step.operator)
+            if operator in ('BMC', 'BDC'):
+                info = step.operands[1] if operator == 'BDC' else None
+                if isinstance(info, Name):
+                    info = properties.get(str(info))
+                mcid = int(info.MCID) if isinstance(info, Dictionary) and '/MCID' in info else None
+                stack.append(mcid is not None or str(step.operands[0]) == '/Artifact')
+                if mcid is not None:
+                    self.marks[i] = mcid
+            elif operator == 'EMC' and stack:
+                stack.pop()
+            elif operator in PATH:
+                path = i if path is None else path
+                continue
+            elif not any(stack):
+                if operator in SHAPES:
+                    self.loose.append(('shapes', i if path is None else path, i))
+                elif operator in TEXT:
+                    self.loose.append(('text', i, i))
+                elif operator == 'INLINE IMAGE':
+                    self.loose.append(('graphics', i, i))
+                elif operator == 'Do':
+                    name = str(step.operands[0])
+                    if name not in blocks:
+                        blocks[name] = block_kind(xobjects.get(name), resources)
+                    if blocks[name]:
+                        self.loose.append((blocks[name], i, i))
+            path = None
+
+    def runs(self, pieces):
+        """Joins pieces that follow each other directly: (first step, last step)."""
+        found, last = [], None
+        for n in sorted(pieces):
+            _, first, end = self.loose[n]
+            if last == n - 1 and all(str(step.operator) in SETTINGS for step in self.steps[found[-1][1] + 1:first]):
+                found[-1][1] = end
+            else:
+                found.append([first, end])
+            last = n
+        return found
+
+    def rewrite(self, pdf, wrap, hide=()):
+        """Puts marks around runs of steps, and turns tagged content with the numbers in `hide` into decoration."""
+        begin, end = {}, {last for _, last, _ in wrap}
+        for first, _, mark in wrap:
+            begin[first] = mark
+        out = []
+        for i, step in enumerate(self.steps):
+            if i in begin:
+                out.append(begin[i])
+            out.append(DECORATION if self.marks.get(i) in hide else step)
+            if i in end:
+                out.append(ContentStreamInstruction([], Operator('EMC')))
+        self.page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
+
+
+DECORATION = ContentStreamInstruction([Name.Artifact], Operator('BMC'))
+
+
+def content_mark(number):
+    return ContentStreamInstruction([Name.Span, Dictionary(MCID=number)], Operator('BDC'))
+
+
+def stamp(source, pages=None):
+    """Numbers every untagged piece in a copy, so its place on the page can be looked up with certainty.
+    Returns the layout of that copy, and the kinds of the pieces per page."""
+    kinds, copy = {}, io.BytesIO()
+    with pikepdf.open(source) as pdf:
+        for number, page in enumerate(pdf.pages):
+            if pages is not None and number not in pages:
+                continue
+            content = Content(page)
+            if content.loose:
+                kinds[number] = [kind for kind, _, _ in content.loose]
+                content.rewrite(pdf, [(first, last, content_mark(LOOSE + n)) for n, (_, first, last) in enumerate(content.loose)])
+        pdf.save(copy)
+    return Layout(pdfium.PdfDocument(copy)), kinds
+
+
+def make_part(kind, pieces, box=None, text=''):
+    return {'kind': kind, 'pieces': pieces, 'box': box, 'text': text}
+
+
+def group_shapes(shapes, size):
+    """Shapes close to each other belong together, such as those of a chart. Large ones are backgrounds."""
+    large = [s for s in shapes if (s[1][2] - s[1][0]) * (s[1][3] - s[1][1]) > size[0] * size[1] / 2]
+    small = [s for s in shapes if s not in large] if large else shapes
+    for gap, most in ((3, 40), (12, 40), (40, 40), (math.inf, 1)):
+        groups = []
+        for n, box in small:
+            pieces = [n]
+            touching = True
+            while touching:
+                touching = [g for g in groups if box[0] - gap <= g[1][2] and g[1][0] <= box[2] + gap and box[1] - gap <= g[1][3] and g[1][1] <= box[3] + gap]
+                for group in touching:
+                    groups.remove(group)
+                    pieces, box = group[0] + pieces, union(box, group[1])
+            groups.append((pieces, box))
+            if len(groups) > most:
+                break
+        else:
+            break
+    boxes = dict(small)
+    found = [[make_part('shapes', [n], box)] for n, box in large]
+    for pieces, box in groups:
+        # Taking a drawing of hundreds of lines apart by hand makes no sense.
+        found.append([make_part('shapes', [n], boxes[n]) for n in sorted(pieces)] if len(pieces) <= 60 else [make_part('shapes', pieces, box)])
+    return found
+
+
+BULLET = re.compile(r'\s*([•▪◦‣●○■–—*-]|\d{1,3}[.)])(\s|$)')
+
+
+def group_text(words):
+    """Words on the same line make a part, and lines close below each other a group."""
+    lines = []
+    for n, box, text, (base, size) in words:
+        last = lines[-1] if lines else None
+        if last and abs(base - last['base']) < size / 2 and box[0] < last['box'][2] + 1.5 * size and box[2] > last['box'][0] - 1.5 * size:
+            last['pieces'].append(n)
+            last['box'], last['text'] = union(last['box'], box), last['text'] + text
+        else:
+            lines.append({**make_part('text', [n], box, text), 'base': base, 'size': size})
     groups = []
-    for number, page in enumerate(pdf.pages):
-        kinds = {}
-        mark_untagged(pdf, page, set(), set(), kinds)
-        for kind in ('shapes', 'graphics', 'text'):
-            if kinds.get(kind):
-                parts = [(box, text) for k, box, text in layout.page(number)[2] if k == kind]
-                text = clean(' '.join(text for _, text in parts))
-                groups.append({'page': number + 1, 'kind': kind, 'count': kinds[kind], 'text': text[:300],
-                               'boxes': [layout.relative(number, box) for box, _ in parts[:300]]})
+    for line in lines:
+        last = groups[-1][-1] if groups else None
+        size = line['size']
+        if (last and not BULLET.match(line['text']) and max(size, last['size']) < 1.2 * min(size, last['size']) + .1
+                and size / 2 < last['base'] - line['base'] < 1.8 * size
+                and line['box'][0] < last['box'][2] and line['box'][2] > last['box'][0]):
+            groups[-1].append(line)
+        else:
+            groups.append([line])
     return groups
 
 
+def loose_groups(layout, number, kinds):
+    """The untagged content of a page as groups of parts. A part is the smallest thing a person can choose."""
+    page, _, places = layout.page(number)
+    shapes, words, blank, groups = [], [], [], []
+    for n, kind in enumerate(kinds):
+        found = places.get(n, [])
+        box = None
+        for part, _, _ in found:
+            box = union(box, part)
+        text = ''.join(text for _, text, _ in found)
+        if not found or (kind == 'text' and not text.strip()):
+            blank.append(n)
+        elif kind == 'shapes':
+            shapes.append((n, box))
+        elif kind == 'text' and found[0][2]:
+            words.append((n, box, text, found[0][2]))
+        else:
+            groups.append([make_part(kind, [n], box, text)])
+    groups = group_shapes(shapes, page.get_size()) + groups + group_text(words)
+    if blank:
+        groups.append([make_part('blank', blank)])
+    return groups
+
+
+def anchors(elements):
+    """The tags that new tags can go before or after, in reading order."""
+    open_to, found = set(), []
+    for element in elements:
+        if element.parent is None or id(element.parent) in open_to:
+            if element.kind in CONTAINERS and not element.content and not element.objects:
+                open_to.add(id(element))
+            else:
+                found.append(element)
+    return found
+
+
+def anchors_per_page(elements):
+    pages = {}
+    for element in anchors(elements):
+        for number in dict.fromkeys(page for page, _ in element.refs()) or [element.page]:
+            pages.setdefault(number, []).append(element)
+    return pages
+
+
+def suggest_slot(box, places):
+    """Where content belongs in the reading order: 0 is before the first tag on the page, 1 after it, and so on."""
+    if box is None:
+        return len(places)
+    middle = (box[1] + box[3]) / 2
+    known = [(i, b) for i, b in enumerate(places) if b]
+    around = [i for i, b in known if b[0] <= box[0] and b[2] >= box[2] and b[1] <= middle <= b[3]]
+    if around:
+        return around[-1] + 1
+    column = [(i, b) for i, b in known if b[0] < box[2] and b[2] > box[0]]
+    for candidates in (column, known):
+        above = [(b[1], -i) for i, b in candidates if (b[1] + b[3]) / 2 >= middle]
+        if above:
+            return 1 - min(above)[1]
+        if candidates:
+            return min((-b[3], i) for i, b in candidates)[1]
+    return 0
+
+
+def untagged(layout, kinds, elements):
+    pages, found = anchors_per_page(elements), []
+    for number in kinds:
+        tags = pages.get(number, [])
+        places = [layout.area(number, tag.refs()) for tag in tags]
+        parts, groups = [], []
+        for group in loose_groups(layout, number, kinds[number]):
+            box = None
+            for part in group:
+                box = union(box, part['box']) if part['box'] else box
+            groups.append({'parts': list(range(len(parts), len(parts) + len(group))), 'slot': suggest_slot(box, places)})
+            parts += [{'kind': part['kind'], 'count': len(part['pieces']), 'box': layout.relative(number, part['box']), 'text': clean(part['text'])[:500]}
+                      for part in group]
+        found.append({'page': number + 1, 'parts': parts, 'groups': groups,
+                      'anchors': [{'kind': tag.kind, 'text': layout.find(tag.refs())[2][:80]} for tag in tags]})
+    return found
+
+
 def inspect(source):
-    layout = Layout(pdfium.PdfDocument(source))
+    layout, kinds = stamp(source)
     with pikepdf.open(source) as pdf:
         elements = structure(pdf)
         images, blocks, tables, links = [], [], [], []
@@ -288,7 +557,7 @@ def inspect(source):
                     'preview': [[place(cell)[1][:60] for cell in row[:6]] for row in rows[:4]],
                     'headerRow': all(map(is_header, rows[0])), 'headerColumn': all(is_header(row[0]) for row in rows),
                 })
-        for key, number, annot in link_annotations(pdf, layout):
+        for key, number, annot in link_annotations(pdf):
             box = None
             text = ''
             try:
@@ -304,7 +573,7 @@ def inspect(source):
         with pdf.open_metadata() as meta:
             title = str(meta.get('dc:title') or '')
         return {'pages': len(pdf.pages), 'tagged': bool(elements), 'outline': has_outline(pdf), 'title': title, 'lang': str(pdf.Root.get('/Lang', '')),
-                'images': images, 'blocks': blocks, 'tables': tables, 'links': links, 'untagged': untagged(pdf, layout)}
+                'images': images, 'blocks': blocks, 'tables': tables, 'links': links, 'untagged': untagged(layout, kinds, elements)}
 
 
 def render(source, target, number):
@@ -385,59 +654,126 @@ def can_hide(element):
     return bool(element.refs()) and all(mcid is not None for _, mcid in element.refs()) and not any(e.objects for e in element.descend())
 
 
-def mark_untagged(pdf, page, hide, kinds, count=None):
-    """Marks content as decoration: tagged content by number (`hide`) and untagged content by kind (`kinds`).
-    With `count`, only counts the untagged content per kind."""
-    resources = page.get('/Resources', Dictionary())
-    properties = resources.get('/Properties', Dictionary())
-    xobjects = resources.get('/XObject', Dictionary())
-    artifact = pikepdf.ContentStreamInstruction([Name.Artifact], Operator('BMC'))
-    end = pikepdf.ContentStreamInstruction([], Operator('EMC'))
-    out, stack, path = [], [], None
+def own_content(pdf, number, owners):
+    """Registers new content numbers of a page, so that programs can find the tag from the content."""
+    root = pdf.Root.StructTreeRoot
+    if '/ParentTree' not in root:
+        root.ParentTree = pikepdf.NumberTree.new(pdf).obj
+    tree = pikepdf.NumberTree(root.ParentTree)
+    page = pdf.pages[number].obj
+    if '/StructParents' not in page:
+        page.StructParents = max([int(root.get('/ParentTreeNextKey', 0)) - 1, *tree.keys()], default=-1) + 1
+        root.ParentTreeNextKey = int(page.StructParents) + 1
+    key = int(page.StructParents)
+    entries = list(tree[key]) if key in tree and isinstance(tree[key], Array) else []
+    entries += [None] * (max(owners) + 1 - len(entries))
+    for mcid, owner in owners.items():
+        entries[mcid] = owner
+    tree[key] = pdf.make_indirect(Array(entries))
 
-    def loose(kind, start):
-        if count is not None:
-            count[kind] = count.get(kind, 0) + 1
-        if kind in kinds:
-            out.insert(start, artifact)
-            return True
-        return False
 
-    for step in pikepdf.parse_content_stream(page):
-        operator = str(step.operator)
-        after = False
-        if operator in ('BMC', 'BDC'):
-            info = step.operands[1] if operator == 'BDC' else None
-            if isinstance(info, Name):
-                info = properties.get(str(info))
-            mcid = int(info.MCID) if isinstance(info, Dictionary) and '/MCID' in info else None
-            stack.append(mcid is not None or str(step.operands[0]) == '/Artifact')
-            if mcid in hide and mcid is not None:
-                step = artifact
-        elif operator == 'EMC' and stack:
-            stack.pop()
-        elif operator in PATH:
-            path = len(out) if path is None else path
-        elif not any(stack):
-            start = len(out) if path is None else path
-            if operator in SHAPES:
-                after = loose('shapes', start)
-            elif operator in TEXT:
-                after = loose('text', len(out))
-            elif operator == 'INLINE IMAGE':
-                after = loose('graphics', len(out))
-            elif operator == 'Do':
-                target = xobjects.get(str(step.operands[0]))
-                # Content that has its own tags inside isn't untagged.
-                if target is None or '/StructParents' not in target:
-                    after = loose('graphics', len(out))
-        if operator not in PATH:
-            path = None
-        out.append(step)
-        if after:
-            out.append(end)
-    if count is None:
-        page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
+def insert_tags(pdf, elements, tags, number, slot, nodes):
+    """Puts new tags in the reading order. `tags` are the existing ones per page."""
+    here = tags.get(number, [])
+    if here:
+        beside, after = (here[slot - 1], True) if slot else (here[0], False)
+    else:
+        before = [p for p in tags if p is not None and p < number]
+        later = [p for p in tags if p is not None and p > number]
+        beside, after = (tags[max(before)][-1], True) if before else (tags[min(later)][0], False) if later else (None, True)
+    while beside and beside.parent and not beside.parent.node.is_indirect:
+        beside = beside.parent
+    if beside:
+        parent = beside.parent.node if beside.parent else pdf.Root.StructTreeRoot
+        items = kids(parent)
+        at = next(i for i, item in enumerate(items) if same(item, beside.node)) + after
+    else:
+        parent = elements[0].node if elements and elements[0].node.is_indirect else pdf.Root.StructTreeRoot
+        items = kids(parent)
+        at = len(items)
+    for node in nodes:
+        node.P = parent
+    items[at:at] = nodes
+    replace_kids(parent, items)
+
+
+def read_choices(chosen, pages):
+    """Checks what a person chose for untagged content: a list of choices per page, in reading order."""
+    choices = {}
+    for choice in chosen:
+        number, kind = int(choice['page']) - 1, str(choice.get('as'))
+        if not 0 <= number < pages or not re.fullmatch(r'Artifact|P|H[1-6]|LI|Figure', kind):
+            raise RepairError('Unknown choice for untagged content.')
+        choices.setdefault(number, []).append((kind, [int(part) for part in choice['parts']], int(choice.get('slot') or 0), str(choice.get('alt') or '').strip()[:2000]))
+    return choices
+
+
+def tag_untagged(pdf, source, elements, choices, hide):
+    """Tags untagged content or marks it as decoration. Returns how many pieces were tagged and on how many pages content was marked."""
+    layout, kinds = stamp(source, set(choices)) if choices else (None, {})
+    tags = anchors_per_page(elements)
+    tagged = decorated = 0
+    if any(kind != 'Artifact' for page in choices.values() for kind, *_ in page) and not elements:
+        root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
+        root.K = Array([pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, P=root))])
+        pdf.Root.StructTreeRoot = root
+        pdf.Root.MarkInfo = Dictionary(Marked=True)
+        elements = structure(pdf)
+    # From the last page to the first: pages without tags share the place after an earlier page.
+    for number in sorted(set(choices) | set(hide), reverse=True):
+        page = pdf.pages[number]
+        content = Content(page)
+        parts = [part for group in loose_groups(layout, number, kinds.get(number, [])) for part in group] if number in choices else []
+        used = [part for _, chosen, _, _ in choices.get(number, []) for part in chosen]
+        slots = len(tags.get(number, []))
+        if len(set(used)) != len(used) or any(not 0 <= part < len(parts) for part in used) or any(not 0 <= slot <= slots for _, _, slot, _ in choices.get(number, [])):
+            raise RepairError('These corrections don’t belong to this version. Reload the page and try again.')
+        known = [mcid for _, mcid in (ref for e in elements for ref in e.content if ref[0] == number) if mcid is not None]
+        free = max([*known, *content.marks.values()], default=-1) + 1
+        wrap, owners, places, pieces = [], {}, {}, []
+        for kind, chosen, slot, alt in choices.get(number, []):
+            found = [piece for part in chosen for piece in parts[part]['pieces']]
+            if kind == 'Artifact':
+                pieces += found
+                continue
+            runs = content.runs(found)
+            if not runs:
+                continue
+            if any(parts[part]['kind'] == 'mixed' for part in chosen):
+                raise RepairError('One of the blocks contains decoration, so it can only be marked as decoration as a whole.')
+            numbers = list(range(free, free + len(runs)))
+            free += len(runs)
+            wrap += [(first, last, content_mark(mcid)) for (first, last), mcid in zip(runs, numbers)]
+            node = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name('/' + ('LBody' if kind == 'LI' else kind)), Pg=page.obj, K=Array(numbers)))
+            owners.update(dict.fromkeys(numbers, node))
+            if kind == 'Figure':
+                box = None
+                for part in chosen:
+                    box = union(box, parts[part]['box']) if parts[part]['box'] else box
+                if box:
+                    node.A = Dictionary(O=Name.Layout, Placement=Name.Block, BBox=Array([round(v, 2) for v in box]))
+                if alt:
+                    node.Alt = String(alt)
+            nodes = places.setdefault(slot, [])
+            if kind == 'LI':
+                item = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.LI, K=Array([node])))
+                node.P = item
+                # List items that follow each other make one list.
+                if not nodes or nodes[-1].S != Name.L:
+                    nodes.append(pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.L, K=Array([]))))
+                item.P = nodes[-1]
+                nodes[-1].K.append(item)
+            else:
+                nodes.append(node)
+            tagged += 1
+        wrap += [(first, last, DECORATION) for first, last in content.runs(pieces)]
+        decorated += bool(pieces)
+        content.rewrite(pdf, wrap, hide.get(number, ()))
+        for slot, nodes in places.items():
+            insert_tags(pdf, elements, tags, number, slot, nodes)
+        if owners:
+            own_content(pdf, number, owners)
+    return tagged, decorated
 
 
 def outline_entries(layout, elements):
@@ -479,7 +815,7 @@ def plural(n, one, many):
     return f'{n} {one if n == 1 else many}'
 
 
-def apply(pdf, layout, edits):
+def apply(pdf, source, edits):
     """Applies the corrections. Returns what changed and the pages whose content was rewritten."""
     elements = structure(pdf)
     changes = []
@@ -502,7 +838,7 @@ def apply(pdf, layout, edits):
         elif str(edit.get('alt', '')).strip():
             element.node.Alt = String(str(edit['alt']).strip()[:2000])
             described += 1
-    links = {key: annot for key, _, annot in link_annotations(pdf, layout)}
+    links = {key: annot for key, _, annot in link_annotations(pdf)}
     renamed = 0
     for key, text in edits.get('links', {}).items():
         if key not in links or not str(text).strip():
@@ -526,15 +862,8 @@ def apply(pdf, layout, edits):
                 elif cell.kind == 'TH' and not is_header(cell):
                     set_scope(cell, 'Row' if c == 0 else 'Column')
 
-    loose = {}
-    for group in edits.get('untagged', []):
-        number, kind = int(group['page']) - 1, group['kind']
-        if not 0 <= number < len(pdf.pages) or kind not in ('shapes', 'graphics', 'text'):
-            raise RepairError('Unknown group of untagged content.')
-        loose.setdefault(number, set()).add(kind)
-    rewritten = sorted(set(hide) | set(loose))
-    for number in rewritten:
-        mark_untagged(pdf, pdf.pages[number], hide.get(number, set()), loose.get(number, set()))
+    choices = read_choices(edits.get('untagged', []), len(pdf.pages))
+    tagged, decorated = tag_untagged(pdf, source, elements, choices, hide)
     for element in hidden:
         for page, mcid in element.refs():
             set_owner(pdf, page, mcid, None)
@@ -547,10 +876,13 @@ def apply(pdf, layout, edits):
         (renamed, 'link description was changed', 'link descriptions were changed'),
         (len(edits.get('headings', {})), 'heading or paragraph was changed', 'headings or paragraphs were changed'),
         (len(edits.get('tables', {})), 'table was given header cells', 'tables were given header cells'),
-        (len(loose), 'page had untagged content marked as decoration', 'pages had untagged content marked as decoration'),
+        (tagged, 'piece of untagged content was tagged', 'pieces of untagged content were tagged'),
+        (decorated, 'page had untagged content marked as decoration', 'pages had untagged content marked as decoration'),
     ):
         if n:
             changes.append(plural(n, one, many))
     if edits.get('outline'):
-        changes.append(make_outline(pdf, outline_entries(layout, elements)))
-    return changes, rewritten
+        copy = io.BytesIO()
+        pdf.save(copy)  # so that new headings can be read too
+        changes.append(make_outline(pdf, outline_entries(Layout(pdfium.PdfDocument(copy)), structure(pdf))))
+    return changes, sorted(set(hide) | set(choices))
