@@ -269,6 +269,10 @@ function renderIssue(issue) {
         `${location.page ? `Page ${location.page}: ` : ''}${location.message}`,
         el('code', { textContent: location.context }),
       ))),
+      // In a new tab, because leaving the start page clears its results.
+      issue.category && issue.category !== 'other' ? el('p', { className: 'more' }, el('a', {
+        href: `/help#${issue.category}`, target: '_blank', rel: 'noopener', textContent: `About ${issue.categoryLabel.toLowerCase()} (opens in a new tab)`,
+      })) : null,
     ));
   });
   return details;

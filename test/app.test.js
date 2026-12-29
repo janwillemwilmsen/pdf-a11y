@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import { createServer } from '../server.js';
+import { GUIDE } from '../lib/guidance.js';
 import { createLimiter } from '../lib/limiter.js';
 import { normaliseReport, pageOf, ReportError } from '../lib/report.js';
 import { createStore } from '../lib/store.js';
@@ -38,6 +39,13 @@ const json = (data) => (req, res) => res.end(JSON.stringify(data));
 test('page numbers are 1-based and absent for document-level contexts', () => {
   assert.equal(pageOf('root/document[0]/pages[149](451 0 obj PDPage)/annots[0]'), 150);
   assert.equal(pageOf('root/document[0]'), null);
+});
+
+test('every PDF/UA-1 rule is explained on the help page', () => {
+  // The rule numbers of veraPDF 1.30.4; compare again when updating it.
+  const rules = readFileSync(new URL('./fixtures/ua1-rules.txt', import.meta.url), 'utf8').trim().split(/\s+/);
+  assert.deepEqual(GUIDE.flatMap((c) => c.rules.map((r) => r.rule)).sort(), rules.sort());
+  for (const { about, rules: list } of GUIDE) assert.ok(about && list.length && list.every((r) => r.title && r.fix));
 });
 
 test('a real failing report is normalised', () => {

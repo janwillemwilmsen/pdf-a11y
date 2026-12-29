@@ -54,6 +54,17 @@ button.button { min-height: 2.5rem; padding: .4rem .9rem; font: inherit; font-si
 .form-row input { width: 100%; }
 .form-row .quiet { min-height: 2.75rem; }
 
+.help h2 { margin: 2.5rem 0 .6rem; }
+.help h3 { margin: 1.5rem 0 .3rem; }
+.help :is(p, li, dd) { max-width: 42rem; }
+.help li { margin-bottom: .35rem; }
+.help .contents { display: block; padding: 0; }
+.help .rules { margin: 0 0 .75rem; }
+.help .rules li { margin-bottom: .75rem; }
+.help dt { font-weight: 600; }
+.help dd { margin: 0 0 .75rem; }
+.more { margin: .75rem 0 0; }
+
 #results { margin-top: 2.5rem; }
 .results-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
 .card { margin-top: 1rem; padding: 1rem 1.15rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }

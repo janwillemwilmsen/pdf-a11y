@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Help – PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/help.js"></script>
+</head>
+<body>
+  <nav aria-label="Main">
+    <a href="/">Check files</a>
+    <a href="/history">History</a>
+    <a href="/help" aria-current="page">Help</a>
+    <a href="/admin">Admin</a>
+  </nav>
+  <main class="help">
+    <h1>Help</h1>
+    <p class="lead">What makes a PDF accessible, which standards exist, and every kind of issue this tool can find.</p>
+    <nav class="contents" aria-label="On this page">
+      <ul>
+        <li><a href="#basics">What makes a PDF accessible?</a></li>
+        <li><a href="#results">Reading a result</a></li>
+        <li><a href="#standards">The standards</a></li>
+        <li><a href="#law">Standards and the law</a></li>
+        <li><a href="#manual">What software can’t check</a></li>
+        <li><a href="#issues">All issues</a></li>
+        <li><a href="#words">Words explained</a></li>
+      </ul>
+    </nav>
+
+    <h2 id="basics">What makes a PDF accessible?</h2>
+    <p>A PDF describes where letters and lines go on a page. That is enough to see and print it, but not for people who use a screen reader, a braille display, only a keyboard or a changed layout. An accessible PDF therefore also has:</p>
+    <ul>
+      <li><strong>Tags</strong> that say what is a heading, paragraph, list, table or image, in the right reading order</li>
+      <li><strong>Alternative text</strong> for images that carry information</li>
+      <li>A <strong>title</strong> and a <strong>language</strong></li>
+      <li>Text that can be read as <strong>text</strong>, not as a picture of a page</li>
+      <li>Links and form fields that have a <strong>description</strong> and work with the <strong>keyboard</strong></li>
+    </ul>
+    <p>The best place to arrange this is the source document. Use real headings, lists and tables in Word, LibreOffice or InDesign, add alternative text there, and export as a tagged PDF or PDF/UA. “Print to PDF” usually loses the tags.</p>
+
+    <h2 id="results">Reading a result</h2>
+    <ul>
+      <li>An <strong>issue</strong> is one rule that the file breaks. A <strong>place</strong> is one spot where that happens. One wrong setting can give thousands of places.</li>
+      <li>Fix issues in this order: missing tags, title and language, headings and images, tables and lists, then fonts. Adding tags often solves many others at once.</li>
+      <li>Fewer places doesn’t always mean more accessible. A missing title counts once, but matters to everyone.</li>
+      <li><strong>Try to repair</strong> fixes settings, titles, language and link descriptions, and adds tags to PDFs without them. Always check the result yourself.</li>
+    </ul>
+
+    <h2 id="standards">The standards</h2>
+    <p>You can choose the first three when you check a file.</p>
+    <h3>PDF/UA-1</h3>
+    <p>ISO 14289-1, from 2012 and revised in 2014. UA stands for “universal accessibility”. It is for PDF 1.7 and older, which covers most PDFs, so <strong>use this one unless you know the file is PDF 2.0</strong>. This tool checks 106 rules for it.</p>
+    <h3>PDF/UA-2</h3>
+    <p>ISO 14289-2, from 2024. The version for PDF 2.0, with newer tags and better support for formulas. Older PDFs always fail it. The checker has more than 1,700 rules for it, but most only say which tag may not be inside which other tag.</p>
+    <h3>WTPDF 1.0</h3>
+    <p>“Well-Tagged PDF”, published by the PDF Association in 2024, also for PDF 2.0. This tool checks its <em>accessibility</em> level, which matches PDF/UA-2. Its other level is about <em>reuse</em> of the content, for example by converting it to a web page.</p>
+    <h3>WCAG</h3>
+    <p>The Web Content Accessibility Guidelines, used for websites, apps and documents. WCAG also covers things PDF/UA leaves to people, such as colour contrast and clear link texts. This tool doesn’t check WCAG. The two complement each other: PDF/UA says how the file must be built, WCAG what the reader must be able to do.</p>
+    <h3>Matterhorn Protocol</h3>
+    <p>Not a separate standard, but the PDF Association’s checklist for PDF/UA-1: 136 ways a file can fail. About a third usually need a person to judge.</p>
+
+    <h2 id="law">Standards and the law</h2>
+    <p>This is general information from December 2026, not legal advice.</p>
+    <ul>
+      <li>European rules point to <strong>EN 301 549</strong>. That standard applies WCAG level A and AA to documents, including PDFs. Version 3.2.1 uses WCAG 2.1; version 4.1.1, from September 2026, uses WCAG 2.2.</li>
+      <li><strong>Public sector:</strong> websites and apps, including documents published on them, fall under the Web Accessibility Directive. In the Netherlands, that is the government decree on digital accessibility. There are exceptions, for example for many office files from before 23 September 2018.</li>
+      <li><strong>Businesses:</strong> the European Accessibility Act has applied since 28 June 2025 to certain products and services, such as online shops, banking and e-books.</li>
+    </ul>
+    <p>So the law generally asks for WCAG, not PDF/UA by name. A PDF that meets PDF/UA covers much of the technical part, but a pass here doesn’t prove that you meet the law.</p>
+
+    <h2 id="manual">What software can’t check</h2>
+    <p>A file can pass every check and still be hard to use. A person should answer these questions:</p>
+    <ul>
+      <li>Does each alternative text say what the image means? “Image 1” passes the check but helps nobody.</li>
+      <li>Is the reading order logical, also with columns, side notes and captions?</li>
+      <li>Are the tags right? A heading tagged as a paragraph isn’t noticed.</li>
+      <li>Is there enough contrast between text and background?</li>
+      <li>Is information given by colour alone, for example “the red items are required”?</li>
+      <li>Do link texts make sense on their own? “Click here” doesn’t.</li>
+      <li>Is the title meaningful and the chosen language right?</li>
+      <li>Can the form be filled in with only a keyboard?</li>
+    </ul>
+    <p>A good test is to listen to the file with a screen reader, such as the free NVDA for Windows or VoiceOver on a Mac.</p>
+
+    <h2 id="issues">All issues</h2>
+    <p>These are all rules that the checker has for <strong>PDF/UA-1</strong>, by subject. The number is the clause and test, as shown in a scan result. For PDF/UA-2 and WTPDF the subjects are the same, but the checks are more detailed.</p>
+    <p id="status" role="status">Loading…</p>
+    <div id="guide"></div>
+
+    <h2 id="words">Words explained</h2>
+    <dl>
+      <dt>Tag</dt><dd>An invisible label that says what a piece of content is, such as H1 (heading), P (paragraph), L (list), Table, TH (header cell), Figure (image) or Link.</dd>
+      <dt>Artifact</dt><dd>Something that isn’t real content, such as a page number, repeated header, line or background. Screen readers skip it.</dd>
+      <dt>Alternative text</dt><dd>A description that replaces an image for people who can’t see it.</dd>
+      <dt>Role map</dt><dd>A list that links custom tags, such as “Intro text”, to standard ones, such as P.</dd>
+      <dt>Metadata</dt><dd>Information about the file, such as title and author. PDFs store it in a format called XMP.</dd>
+      <dt>Unicode</dt><dd>The worldwide numbering of characters. It lets software know that a shape in a font is the letter “a”.</dd>
+      <dt>Annotation</dt><dd>Anything on top of the page: links, form fields, comments and stamps.</dd>
+      <dt>OCR</dt><dd>Text recognition, which turns a scanned picture of a page into real text.</dd>
+      <dt>veraPDF</dt><dd>The open-source checker behind this tool.</dd>
+    </dl>
+  </main>
+</body>
+</html>

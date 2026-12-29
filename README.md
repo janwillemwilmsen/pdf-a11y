@@ -55,7 +55,7 @@ Automated checks don't cover everything. A file that passes still needs a person
 ## How it works
 
 - `server.js` serves the page and passes each upload to veraPDF. It has no npm dependencies.
-- `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles and fixes; add more there.
+- `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles, fixes and explanations, for the results and for `/help`.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
 - `lib/store.js` saves the scan history and the PDFs.
 - `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the fixes, `server.py` receives the files. Checking keeps working without it.

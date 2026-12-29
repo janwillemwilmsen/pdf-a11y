@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAuth } from './lib/auth.js';
 import { DownloadError, downloadPdf } from './lib/download.js';
+import { GUIDE } from './lib/guidance.js';
 import { createLimiter } from './lib/limiter.js';
 import { RepairError, repairPdf } from './lib/repair.js';
 import { normaliseReport, PROFILES, ReportError } from './lib/report.js';
@@ -13,9 +14,11 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
   '/scan': ['scan.html', 'text/html; charset=utf-8'],
+  '/help': ['help.html', 'text/html; charset=utf-8'],
   '/admin': ['admin.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/history.js': ['history.js', 'text/javascript; charset=utf-8'],
+  '/help.js': ['help.js', 'text/javascript; charset=utf-8'],
   '/scan.js': ['scan.js', 'text/javascript; charset=utf-8'],
   '/shared.js': ['shared.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -273,6 +276,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       const [, area, id] = /^(\/admin)?\/api\/scans\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
       if (id && !area && req.method === 'GET') return send(200, found(store.get(id)));
       if (id && area && req.method === 'DELETE') return send(200, { deleted: found(store.remove(id)) });
+      if (route === 'GET /api/guide') return send(200, GUIDE);
       if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl) });
       if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
         const [file, type] = STATIC[url.pathname];
