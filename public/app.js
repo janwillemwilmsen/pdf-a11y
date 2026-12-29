@@ -15,15 +15,16 @@ function addItem(name, send, problem) {
   $('results').hidden = false;
   const badge = el('span', { className: 'badge waiting', textContent: 'Waiting' });
   const body = el('div', { className: 'card-body' });
+  const heading = el('h3', { textContent: name, tabIndex: -1 });
   const card = el('article', { className: 'card' },
     el('div', { className: 'card-head' },
-      el('h3', { textContent: name }),
+      heading,
       badge,
     ),
     body,
   );
   list.prepend(card);
-  const item = { name, send, badge, body, profile: $('profile').value };
+  const item = { name, send, heading, badge, body, profile: $('profile').value };
   if (problem) showError(item, problem);
   else queue.push(item);
   pump();
@@ -82,8 +83,18 @@ async function check(item) {
 }
 
 function showReport(item, report) {
-  item.badge.replaceWith(resultBadge(report.passed));
-  item.body.replaceChildren(...renderReport(report, 4));
+  const badge = resultBadge(report.passed);
+  item.badge.replaceWith(badge);
+  item.badge = badge;
+  item.body.replaceChildren(...renderReport(report, 4, {
+    config,
+    onNew: (scan) => {
+      item.name = scan.name;
+      item.heading.textContent = scan.name;
+      showReport(item, scan);
+      item.heading.focus();
+    },
+  }));
   item.body.querySelector('.actions').append(report.id
     ? el('a', { href: `/scan?id=${report.id}`, textContent: 'Open saved result' })
     : el('span', { className: 'muted', textContent: 'This result couldn’t be saved to the history.' }));

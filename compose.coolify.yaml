@@ -7,6 +7,7 @@ services:
     expose: ["3000"]
     environment:
       VERAPDF_URL: http://verapdf:8080
+      REPAIR_URL: http://repair:8000
       AUTH_USER: ${AUTH_USER:?}
       AUTH_PASSWORD: ${AUTH_PASSWORD:?}
       ADMIN_USER: ${ADMIN_USER:?}
@@ -34,6 +35,17 @@ services:
       timeout: 4s
       retries: 20
     mem_limit: 2g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Behind "Try to repair". Checking keeps working without it.
+  repair:
+    build: ./repair
+    restart: unless-stopped
+    init: true
+    environment:
+      MAX_FILE_MB: ${MAX_FILE_MB:-100}
+    mem_limit: 1536m
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 

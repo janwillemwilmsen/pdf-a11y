@@ -17,7 +17,8 @@ function refresh(message = '') {
 
 function renderRow(scan) {
   const row = el('tr', {},
-    el('th', { scope: 'row' }, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name })),
+    el('th', { scope: 'row' }, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name }),
+      scan.originalId ? el('span', { className: 'issue-count', textContent: 'Repaired version, needs review' }) : null),
     el('td', {}, formatDate(scan.scannedAt)),
     el('td', {}, resultBadge(scan.passed), scan.passed ? null : el('span', { className: 'issue-count', textContent: plural(scan.failedRules, 'issue', 'issues') })),
     el('td', { textContent: scan.profileLabel }),
@@ -25,7 +26,7 @@ function renderRow(scan) {
   if (admin) {
     const button = el('button', { type: 'button', className: 'quiet danger', textContent: 'Delete' });
     button.setAttribute('aria-label', `Delete ${scan.name}, scanned ${formatDate(scan.scannedAt).textContent}`);
-    button.addEventListener('click', () => confirmDelete(`Delete the result of “${scan.name}”?`, async () => {
+    button.addEventListener('click', () => confirmDelete(`Delete the scan of “${scan.name}”, including the PDF?`, async () => {
       await api(`/admin/api/scans/${scan.id}`, { method: 'DELETE' });
       const next = row.nextElementSibling ?? row.previousElementSibling;
       row.remove();
@@ -74,7 +75,7 @@ $('more').addEventListener('click', async () => {
 
 if (admin) {
   $('confirm-no').addEventListener('click', () => $('confirm').close());
-  $('delete-all').addEventListener('click', () => confirmDelete(`Delete all ${plural(total, 'scan', 'scans')}?`, async () => {
+  $('delete-all').addEventListener('click', () => confirmDelete(`Delete all ${plural(total, 'scan', 'scans')}, including the PDFs?`, async () => {
     await api('/admin/api/scans', { method: 'DELETE' });
     rows.replaceChildren();
     total = 0;

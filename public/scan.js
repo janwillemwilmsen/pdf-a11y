@@ -4,10 +4,13 @@ const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('id') ?? '';
 
 try {
-  const report = await api(`/api/scans/${encodeURIComponent(id)}`);
+  const [report, config] = await Promise.all([api(`/api/scans/${encodeURIComponent(id)}`), api('/api/config')]);
   $('name').textContent = report.name;
   document.title = `${report.name} – PDF accessibility checker`;
-  $('report').replaceChildren(...renderReport(report, 2));
+  $('report').replaceChildren(...renderReport(report, 2, {
+    config,
+    onNew: (scan) => { location.href = `/scan?id=${scan.id}`; },
+  }));
   $('report').hidden = false;
   $('status').textContent = '';
 } catch (error) {

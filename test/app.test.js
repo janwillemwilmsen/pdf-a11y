@@ -1,13 +1,26 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { gzipSync } from 'node:zlib';
 import { createServer } from '../server.js';
 import { createLimiter } from '../lib/limiter.js';
 import { normaliseReport, pageOf, ReportError } from '../lib/report.js';
 import { createStore } from '../lib/store.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url)));
+// A store in its own temporary folder, removed when the tests are done.
+const folders = [];
+function tempStore() {
+  const dir = mkdtempSync(join(tmpdir(), 'pdf-a11y-'));
+  const store = createStore(dir);
+  folders.push({ dir, store });
+  return store;
+}
+after(() => { for (const { dir, store } of folders) { store.close(); rmSync(dir, { recursive: true, force: true }); } });
 const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
 
 // Starts the app against a stand-in for veraPDF.
@@ -15,7 +28,7 @@ async function setup(t, reply, options = {}) {
   const upstream = http.createServer((req, res) => {
     req.resume().on('end', () => reply(req, res));
   });
-  const app = createServer({ store: createStore(':memory:'), verapdfUrl: await listen(upstream), ...options });
+  const app = createServer({ store: tempStore(), verapdfUrl: await listen(upstream), ...options });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
   return (body, query = '?profile=ua1') => fetch(`${base}/api/validate${query}`, { method: 'POST', body });
@@ -84,7 +97,7 @@ test('veraPDF problems surface as errors', async (t) => {
 
 test('login protects everything except the health check', async (t) => {
   const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
-  const app = createServer({ store: createStore(':memory:'), verapdfUrl: await listen(upstream), authUser: 'jan', authPassword: 'pä:ss' });
+  const app = createServer({ store: tempStore(), verapdfUrl: await listen(upstream), authUser: 'jan', authPassword: 'pä:ss' });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
   const as = (login) => ({ headers: { Authorization: `Basic ${Buffer.from(login).toString('base64')}` } });
@@ -100,13 +113,13 @@ test('login protects everything except the health check', async (t) => {
 });
 
 test('a half-configured login refuses to start', () => {
-  assert.throws(() => createServer({ store: createStore(':memory:'), verapdfUrl: 'http://x', authUser: 'jan' }), /both/);
-  assert.throws(() => createServer({ store: createStore(':memory:'), verapdfUrl: 'http://x', authPassword: 'p' }), /both/);
+  assert.throws(() => createServer({ store: tempStore(), verapdfUrl: 'http://x', authUser: 'jan' }), /both/);
+  assert.throws(() => createServer({ store: tempStore(), verapdfUrl: 'http://x', authPassword: 'p' }), /both/);
 });
 
 test('scans are saved with their date, listed, opened and deleted by the admin only', async (t) => {
   const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
-  const store = createStore(':memory:');
+  const store = tempStore();
   const app = createServer({ store, verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p', adminUser: 'a', adminPassword: 'q' });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
@@ -145,7 +158,7 @@ test('scans are saved with their date, listed, opened and deleted by the admin o
 
 test('the admin page is off without an admin password, and failed checks are not saved', async (t) => {
   const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('unreadable')))));
-  const store = createStore(':memory:');
+  const store = tempStore();
   const app = createServer({ store, verapdfUrl: await listen(upstream) });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
@@ -163,4 +176,128 @@ test('a result still arrives when it cannot be saved', async (t) => {
   const res = await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-' });
   assert.equal(res.status, 200);
   assert.equal((await res.json()).id, null);
+});
+
+test('the PDF can be opened by users and is deleted with its scan', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  const store = tempStore();
+  const pdfs = join(folders.at(-1).dir, 'pdfs');
+  const app = createServer({ store, verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p', adminUser: 'a', adminPassword: 'q' });
+  const base = await listen(app);
+  t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
+  const call = (path, login, options) => fetch(base + path, { ...options, headers: { 'X-File-Name': 'it%27s%20%C3%A9.pdf', ...(login && { Authorization: `Basic ${btoa(login)}` }) } });
+  const upload = async (body) => (await call('/api/validate', 'u:p', { method: 'POST', body })).json();
+
+  const scan = await upload('%PDF-1.7 one');
+  const other = await upload('%PDF-1.7 two');
+  assert.equal(scan.hasPdf, true);
+  const path = `/api/scans/${scan.id}/pdf`;
+  assert.equal((await call(path)).status, 401);
+  const res = await call(path, 'u:p');
+  assert.equal(await res.text(), '%PDF-1.7 one');
+  assert.equal(res.headers.get('content-type'), 'application/pdf');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(res.headers.get('content-security-policy'), "frame-ancestors 'self'");
+  assert.equal(res.headers.get('content-disposition'), "inline; filename*=UTF-8''it%27s%20%C3%A9.pdf");
+
+  await call(`/admin/api/scans/${scan.id}`, 'a:q', { method: 'DELETE' });
+  assert.equal((await call(path, 'u:p')).status, 404);
+  assert.deepEqual(readdirSync(pdfs), [`${other.id}.pdf`]);
+
+  rmSync(join(pdfs, `${other.id}.pdf`)); // like a scan from before PDFs were stored
+  assert.equal((await (await call(`/api/scans/${other.id}`, 'u:p')).json()).hasPdf, false);
+  assert.equal((await call(`/api/scans/${other.id}/pdf`, 'u:p')).status, 404);
+
+  await upload('%PDF-1.7 three');
+  await call('/admin/api/scans', 'a:q', { method: 'DELETE' });
+  assert.deepEqual(readdirSync(pdfs), []);
+  assert.equal((await upload('%PDF-1.7 four')).hasPdf, true);
+});
+
+test('a PDF can be repaired, corrected and scanned again, and the original stays', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  let answer, seen;
+  const service = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen = { options: JSON.parse(decodeURIComponent(req.headers['x-options'])), pdf: Buffer.concat(chunks).toString() };
+    res.statusCode = answer.error ? 422 : 200;
+    res.end(`${JSON.stringify(answer)}\n${answer.error ? '' : '%PDF-1.7\nfixed'}`);
+  });
+  const store = tempStore();
+  const app = createServer({ store, verapdfUrl: await listen(upstream), repairUrl: await listen(service), authUser: 'u', authPassword: 'p' });
+  const base = await listen(app);
+  t.after(() => { for (const s of [app, upstream, service]) { s.close(); s.closeAllConnections(); } });
+  const call = (path, options, login = 'u:p') => fetch(base + path, { ...options, headers: { ...options?.headers, Authorization: `Basic ${btoa(login)}` } });
+  const post = (path, body) => call(path, { method: 'POST', body: body && JSON.stringify(body) });
+  const original = await (await call('/api/validate', { method: 'POST', body: '%PDF-original', headers: { 'X-File-Name': 'Verslag%20%C3%A9.pdf' } })).json();
+  const at = `/api/scans/${original.id}`;
+
+  assert.equal((await call(`${at}/repair`, { method: 'POST' }, 'u:wrong')).status, 401);
+  assert.equal((await call(`${at}/repair`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal((await post(`${at}/details`, { title: 'x', lang: 'nl' })).status, 409);
+  answer = { error: 'This PDF is protected.' };
+  const refused = await post(`${at}/repair`);
+  assert.deepEqual([refused.status, await refused.json()], [422, answer]);
+  assert.equal(store.list().total, 1);
+
+  answer = { method: 'fix', title: { value: 'Verslag é', suggested: true, changed: true }, lang: { value: 'nl', suggested: true, changed: true }, changes: ['A'], warnings: ['B'], sameLook: true };
+  const repaired = await (await post(`${at}/repair`)).json();
+  assert.deepEqual(seen, { options: { name: 'Verslag é.pdf' }, pdf: '%PDF-original' });
+  assert.equal(repaired.name, 'Verslag é-repaired.pdf');
+  assert.deepEqual(repaired.original, { id: original.id, name: 'Verslag é.pdf', hasPdf: true });
+  assert.deepEqual(repaired.repair.before, { profile: 'ua1', failedRules: original.failedRules, failedChecks: 2 });
+  const download = await call(`/api/scans/${repaired.id}/pdf?download`);
+  assert.match(download.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(await download.text(), '%PDF-1.7\nfixed');
+  assert.equal(await (await call(`${at}/pdf`)).text(), '%PDF-original');
+  assert.deepEqual((await (await call(at)).json()).repairs.map((r) => r.id), [repaired.id]);
+  assert.equal((await post(`/api/scans/${repaired.id}/repair`)).status, 409);
+
+  const details = `/api/scans/${repaired.id}/details`;
+  for (const bad of [{ title: ' ', lang: 'nl' }, { title: 'x', lang: '' }, { title: 'x', lang: 'nl"' }, {}]) assert.equal((await post(details, bad)).status, 400);
+  answer = { ...answer, title: { value: 'Beter', suggested: false, changed: true }, lang: { value: 'nl', suggested: false, changed: false }, changes: [], warnings: [] };
+  const corrected = await (await post(details, { title: ' Beter ', lang: 'nl' })).json();
+  assert.deepEqual(seen.options, { title: 'Beter', lang: 'nl' });
+  assert.equal(corrected.repair.title.value, 'Beter');
+  assert.deepEqual(corrected.repair.lang, { value: 'nl', suggested: false, changed: true });
+  assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A'], ['B'], original.id]);
+
+  const again = await (await post(`/api/scans/${corrected.id}/rescan?profile=ua2`)).json();
+  assert.equal(again.profile, 'ua2');
+  assert.deepEqual(again.repair, corrected.repair);
+  assert.equal((await post(`${at}/rescan?profile=x`)).status, 400);
+  assert.equal((await (await post(`${at}/rescan`)).json()).profile, 'ua1');
+  store.remove(original.id);
+  assert.equal((await (await call(`/api/scans/${again.id}`)).json()).original, null);
+  assert.equal((await post(`${at}/repair`)).status, 404);
+});
+
+test('checking works without the repair service', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  const verapdfUrl = await listen(upstream);
+  const off = createServer({ store: tempStore(), verapdfUrl });
+  const down = createServer({ store: tempStore(), verapdfUrl, repairUrl: 'http://127.0.0.1:1' });
+  t.after(() => { for (const s of [off, down, upstream]) { s.close(); s.closeAllConnections(); } });
+  for (const [app, status, repair] of [[off, 503, false], [down, 422, true]]) {
+    const base = await listen(app);
+    assert.equal((await (await fetch(`${base}/api/config`)).json()).repair, repair);
+    const scan = await (await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-' })).json();
+    assert.equal((await fetch(`${base}/api/scans/${scan.id}/repair`, { method: 'POST' })).status, status);
+  }
+});
+
+test('a history from before repairs existed still opens', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdf-a11y-'));
+  const db = new DatabaseSync(join(dir, 'scans.db'));
+  db.exec(`CREATE TABLE scans (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, size INTEGER NOT NULL,
+    scanned_at TEXT NOT NULL, profile_label TEXT NOT NULL, passed INTEGER NOT NULL, failed_rules INTEGER NOT NULL, failed_checks INTEGER NOT NULL, report BLOB NOT NULL) STRICT;`);
+  db.prepare("INSERT INTO scans VALUES (1, 'old', 'old.pdf', 5, '2026-12-01', 'x', 0, 1, 1, ?)").run(gzipSync('{"passed":false}'));
+  db.close();
+  const store = createStore(dir);
+  folders.push({ dir, store });
+  assert.equal(store.get('old').original, null);
+  const added = await store.add('new.pdf', Buffer.from('%PDF-'), { profileLabel: 'x', passed: false, failedRules: 1, failedChecks: 1 }, 'old');
+  assert.equal(added.original.name, 'old.pdf');
+  assert.equal(store.list().total, 2);
 });

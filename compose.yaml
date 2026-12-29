@@ -9,6 +9,7 @@ services:
       - "127.0.0.1:${PORT:-3000}:3000"
     environment:
       VERAPDF_URL: http://verapdf:8080
+      REPAIR_URL: http://repair:8000
       MAX_FILE_MB: ${MAX_FILE_MB:-100}
       CONCURRENCY: ${CONCURRENCY:-2}
       AUTH_USER: ${AUTH_USER:-}
@@ -40,6 +41,18 @@ services:
       timeout: 4s
       retries: 20
     mem_limit: 2g
+    networks: [internal] # no internet access: it parses untrusted files
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Behind "Try to repair". Checking keeps working without it.
+  repair:
+    build: ./repair
+    restart: unless-stopped
+    init: true
+    environment:
+      MAX_FILE_MB: ${MAX_FILE_MB:-100}
+    mem_limit: 1536m
     networks: [internal] # no internet access: it parses untrusted files
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

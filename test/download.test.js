@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from '../server.js';
 import { DownloadError, downloadPdf, isPublicAddress } from '../lib/download.js';
 import { createStore } from '../lib/store.js';
@@ -70,10 +72,11 @@ test('checking a URL saves the scan with its source; login and input are checked
   const fixture = readFileSync(new URL('./fixtures/fail.json', import.meta.url));
   const verapdfUrl = await site(t, (req, res) => req.resume().on('end', () => res.end(fixture)));
   const files = await site(t, (req, res) => res.end('%PDF-1.7'));
-  const store = createStore(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 'pdf-a11y-'));
+  const store = createStore(dir);
   const app = createServer({ store, verapdfUrl, authUser: 'u', authPassword: 'p', download: (url, options) => downloadPdf(url, { ...options, ...local }) });
   const base = `http://127.0.0.1:${await listen(app)}`;
-  t.after(() => { app.close(); app.closeAllConnections(); });
+  t.after(() => { app.close(); app.closeAllConnections(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const post = (body, headers = { Authorization: `Basic ${btoa('u:p')}` }) => fetch(`${base}/api/validate-url?profile=ua1`, { method: 'POST', headers, body });
 
   assert.equal((await post(JSON.stringify({ url: files }), {})).status, 401);

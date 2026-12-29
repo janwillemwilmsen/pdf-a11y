@@ -1,10 +1,11 @@
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { open, readFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAuth } from './lib/auth.js';
 import { DownloadError, downloadPdf } from './lib/download.js';
 import { createLimiter } from './lib/limiter.js';
+import { RepairError, repairPdf } from './lib/repair.js';
 import { normaliseReport, PROFILES, ReportError } from './lib/report.js';
 import { createStore } from './lib/store.js';
 
@@ -21,7 +22,7 @@ const STATIC = {
 };
 
 const HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cache-Control': 'no-store',
@@ -57,10 +58,11 @@ async function readBody(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency = 2, timeoutMs = 280_000, authUser, authPassword, adminUser, adminPassword, download = downloadPdf }) {
+export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, concurrency = 2, timeoutMs = 280_000, authUser, authPassword, adminUser, adminPassword, download = downloadPdf }) {
   const isUser = createAuth(authUser, authPassword);
   const isAdmin = createAuth(adminUser, adminPassword, 'ADMIN');
   const limit = createLimiter(concurrency);
+  const limitRepairs = createLimiter(1); // needs a lot of memory
   const maxBytes = maxFileMb * 1024 * 1024;
 
   // Each source returns { pdf, name } and, for downloads, sourceUrl.
@@ -77,9 +79,38 @@ export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency =
     return download(address, { maxBytes, signal });
   }
 
-  async function validate(req, res, url, source) {
-    const profile = url.searchParams.get('profile') ?? 'ua1';
+  function profileFrom(url, fallback = 'ua1') {
+    const profile = url.searchParams.get('profile') ?? fallback;
     if (!Object.hasOwn(PROFILES, profile)) throw new HttpError(400, 'Unknown standard.');
+    return profile;
+  }
+
+  async function check(pdf, profile, signal) {
+    const form = new FormData();
+    form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'upload.pdf');
+    const started = Date.now();
+    let raw;
+    try {
+      const response = await fetch(`${verapdfUrl}/api/validate/${profile}`, {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: form,
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
+      });
+      if (!response.ok) throw new Error(`veraPDF answered HTTP ${response.status}`);
+      raw = await response.json();
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      console.error('veraPDF request failed:', error.cause ?? error);
+      throw error.name === 'TimeoutError'
+        ? new HttpError(504, 'The check took too long and was stopped.')
+        : new HttpError(502, 'The checker isn’t available. It may still be starting; try again in a moment.');
+    }
+    return { ...normaliseReport(raw, profile), durationMs: Date.now() - started };
+  }
+
+  async function validate(req, res, url, source) {
+    const profile = profileFrom(url);
 
     const closed = new AbortController();
     res.on('close', () => closed.abort());
@@ -89,34 +120,70 @@ export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency =
       const { pdf, sourceUrl, ...file } = await source(req, closed.signal);
       const name = cleanName(file.name);
 
-      const form = new FormData();
-      form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'upload.pdf');
-      const started = Date.now();
-      let raw;
+      const report = { ...await check(pdf, profile, closed.signal), ...(sourceUrl && { sourceUrl }) };
       try {
-        const response = await fetch(`${verapdfUrl}/api/validate/${profile}`, {
-          method: 'POST',
-          headers: { Accept: 'application/json' },
-          body: form,
-          signal: AbortSignal.any([closed.signal, AbortSignal.timeout(timeoutMs)]),
-        });
-        if (!response.ok) throw new Error(`veraPDF answered HTTP ${response.status}`);
-        raw = await response.json();
-      } catch (error) {
-        if (closed.signal.aborted) throw error;
-        console.error('veraPDF request failed:', error.cause ?? error);
-        throw error.name === 'TimeoutError'
-          ? new HttpError(504, 'The check took too long and was stopped.')
-          : new HttpError(502, 'The checker isn’t available. It may still be starting; try again in a moment.');
-      }
-      const report = { ...normaliseReport(raw, profile), durationMs: Date.now() - started, ...(sourceUrl && { sourceUrl }) };
-      try {
-        return { ...report, ...store.add(name, pdf.length, report) };
+        return { ...report, ...await store.add(name, pdf, report) };
       } catch (error) {
         // A full disk shouldn't cost someone their result.
         console.error('Saving the scan failed:', error);
-        return { ...report, id: null, name, size: pdf.length, scannedAt: new Date().toISOString() };
+        return { ...report, id: null, hasPdf: false, name, size: pdf.length, scannedAt: new Date().toISOString() };
       }
+    });
+  }
+
+  function storedPdf(id) {
+    return store.readPdf(id).then((pdf) => {
+      if (!pdf) throw new HttpError(404, 'The PDF of this scan isn’t stored.');
+      return pdf;
+    });
+  }
+
+  // The three actions below finish even when the visitor leaves; the result is then in the history.
+  async function rescan(id, url) {
+    const scan = found(store.get(id));
+    const profile = profileFrom(url, scan.profile);
+    return limit(async () => {
+      const pdf = await storedPdf(id);
+      const report = await check(pdf, profile);
+      const { repair, sourceUrl } = scan;
+      return store.add(scan.name, pdf, { ...report, ...(repair && { repair }), ...(sourceUrl && { sourceUrl }) }, scan.originalId);
+    });
+  }
+
+  async function saveRepair(scan, options, merge) {
+    if (!repairUrl) throw new HttpError(503, 'Repairing is switched off on this server.');
+    return limitRepairs(async () => {
+      const { pdf, ...result } = await repairPdf(repairUrl, await storedPdf(scan.id), options);
+      const report = await limit(() => check(pdf, scan.profile));
+      return merge(pdf, report, result);
+    });
+  }
+
+  async function repair(id) {
+    const scan = found(store.get(id));
+    if (scan.repair) throw new HttpError(409, 'This version is already repaired.');
+    return saveRepair(scan, { name: scan.name }, (pdf, report, result) => {
+      const before = { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks };
+      return store.add(`${scan.name.replace(/\.pdf$/i, '').slice(0, 240)}-repaired.pdf`, pdf, { ...report, repair: { ...result, before } }, id);
+    });
+  }
+
+  // A person corrects the title and language of a repaired PDF.
+  async function correct(id, req) {
+    const scan = found(store.get(id));
+    if (!scan.repair) throw new HttpError(409, 'Repair this PDF first.');
+    let input;
+    try { input = JSON.parse(await readBody(req, 1024 * 1024)); } catch { /* reported below */ }
+    const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
+    if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
+    if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
+    return saveRepair(scan, { title, lang: input.lang }, (pdf, report, result) => {
+      const merged = {
+        ...scan.repair,
+        title: { ...result.title, changed: scan.repair.title.changed || result.title.changed },
+        lang: { ...result.lang, changed: scan.repair.lang.changed || result.lang.changed },
+      };
+      return store.add(scan.name, pdf, { ...report, repair: merged }, scan.originalId);
     });
   }
 
@@ -156,6 +223,29 @@ export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency =
     return value;
   }
 
+  async function sendPdf(res, id, asDownload) {
+    const pdf = store.pdf(id);
+    if (!pdf) throw new HttpError(404, 'The PDF of this scan isn’t stored.');
+    const file = await open(pdf.path);
+    try {
+      const { size } = await file.stat();
+      res.writeHead(200, {
+        ...HEADERS,
+        // The browser's PDF viewer needs a looser policy; only this site may embed the file.
+        'Content-Security-Policy': "frame-ancestors 'self'",
+        'Content-Type': 'application/pdf',
+        'Content-Length': size,
+        'Content-Disposition': `${asDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(pdf.name.toWellFormed()).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+      });
+      await pipeline(file.createReadStream(), res);
+    } catch (error) {
+      if (!res.headersSent) throw error;
+      res.destroy(); // usually a closed viewer
+    } finally {
+      await file.close();
+    }
+  }
+
   return http.createServer(async (req, res) => {
     const send = (status, body, type = 'application/json; charset=utf-8', extra = {}) => {
       if (res.destroyed || res.headersSent) return;
@@ -173,17 +263,24 @@ export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency =
       if (route === 'POST /api/validate-url') return send(200, await validate(req, res, url, fromUrl));
       if (route === 'GET /api/scans') return send(200, listScans(url));
       if (route === 'DELETE /admin/api/scans') return send(200, { deleted: store.removeAll() });
+      const [, pdfId] = /^\/api\/scans\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
+      if (pdfId && req.method === 'GET') return await sendPdf(res, pdfId, url.searchParams.has('download'));
+      const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|details)$/.exec(url.pathname) ?? [];
+      if (scanId && req.method === 'POST') {
+        if (action === 'rescan') return send(200, await rescan(scanId, url));
+        return send(200, action === 'repair' ? await repair(scanId) : await correct(scanId, req));
+      }
       const [, area, id] = /^(\/admin)?\/api\/scans\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
       if (id && !area && req.method === 'GET') return send(200, found(store.get(id)));
       if (id && area && req.method === 'DELETE') return send(200, { deleted: found(store.remove(id)) });
-      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES });
+      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl) });
       if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
         const [file, type] = STATIC[url.pathname];
         return send(200, await readFile(new URL(`./public/${file}`, import.meta.url)), type);
       }
       throw new HttpError(404, 'Not found.');
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : error instanceof ReportError || error instanceof DownloadError ? 422 : 500;
+      const status = error instanceof HttpError ? error.status : error instanceof ReportError || error instanceof DownloadError || error instanceof RepairError ? 422 : 500;
       if (status === 500 && !res.destroyed) console.error(error);
       const message = status === 500 ? 'Something went wrong while checking this file.' : error.message;
       // Close when the upload wasn't fully read, so the rest isn't parsed as a new request.
@@ -198,10 +295,11 @@ export function createServer({ verapdfUrl, store, maxFileMb = 100, concurrency =
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PORT ?? 3000);
   const dataDir = process.env.DATA_DIR ?? fileURLToPath(new URL('./data', import.meta.url));
-  const store = createStore(join(dataDir, 'scans.db'));
+  const store = createStore(dataDir);
   const server = createServer({
     store,
     verapdfUrl: process.env.VERAPDF_URL ?? 'http://localhost:8080',
+    repairUrl: process.env.REPAIR_URL,
     maxFileMb: Number(process.env.MAX_FILE_MB ?? 100),
     concurrency: Number(process.env.CONCURRENCY ?? 2),
     authUser: process.env.AUTH_USER,

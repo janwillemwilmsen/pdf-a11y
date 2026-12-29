@@ -53,19 +53,149 @@ export async function api(path, options) {
   return data;
 }
 
+const pdfUrl = (id) => `/api/scans/${id}/pdf`;
+
+// Shows the PDF in a modal with the browser's own viewer. Phones often can't show PDFs inside a page, hence the link.
+// For a repaired PDF, buttons switch between the two versions, and the invisible changes are listed.
+function openPdf(report) {
+  const src = pdfUrl(report.id);
+  let frame = el('iframe', { src, title: `PDF: ${report.name}` });
+  const newTab = el('a', { href: src, target: '_blank', rel: 'noopener', textContent: 'Open in new tab' });
+  let versions = null;
+  if (report.repair && report.original?.hasPdf) {
+    versions = el('div', { className: 'versions' });
+    versions.setAttribute('role', 'group');
+    versions.setAttribute('aria-label', 'Version shown');
+    for (const [label, id] of [['Original', report.original.id], ['Repaired', report.id]]) {
+      const button = el('button', { type: 'button', className: 'quiet', textContent: label });
+      button.setAttribute('aria-pressed', String(id === report.id));
+      button.addEventListener('click', () => {
+        for (const other of versions.children) other.setAttribute('aria-pressed', String(other === button));
+        newTab.href = pdfUrl(id);
+        // A new frame, because changing the address of this one adds a step to the Back button.
+        const next = el('iframe', { src: pdfUrl(id), title: `PDF, ${label.toLowerCase()} version: ${report.name}` });
+        frame.replaceWith(next);
+        frame = next;
+      });
+      versions.append(button);
+    }
+  }
+  const close = el('button', { type: 'button', className: 'quiet', textContent: 'Close' });
+  const dialog = el('dialog', { className: 'viewer' },
+    el('div', { className: 'viewer-head' },
+      el('h2', { id: 'viewer-title', textContent: report.name }),
+      ...(versions ? [versions] : []),
+      newTab,
+      close,
+    ),
+    ...(report.repair ? [el('details', { className: 'viewer-changes' },
+      el('summary', { textContent: 'Changes you can’t see on the pages' }),
+      list(changesOf(report.repair)),
+    )] : []),
+    frame,
+  );
+  dialog.setAttribute('aria-labelledby', 'viewer-title');
+  close.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); }); // the backdrop
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+const list = (items) => el('ul', {}, ...items.map((item) => el('li', {}, item)));
+
+function languageName(code) {
+  try { return new Intl.DisplayNames('en', { type: 'language' }).of(code); } catch { return code; }
+}
+
+function changesOf({ title, lang, changes }) {
+  return [
+    title.changed && `Title set to “${title.value}”`,
+    lang.changed && `Language set to ${languageName(lang.value)}`,
+    ...changes,
+  ].filter(Boolean);
+}
+
+// Runs a slow action from a button: one at a time, with progress and errors in `message`.
+async function runAction(button, message, busy, action) {
+  if (button.getAttribute('aria-disabled') === 'true') return;
+  button.setAttribute('aria-disabled', 'true'); // unlike `disabled`, this keeps the focus
+  message.className = 'action-status';
+  message.textContent = busy;
+  try {
+    await action();
+  } catch (error) {
+    message.className = 'action-status error';
+    message.textContent = error.message;
+  }
+  button.removeAttribute('aria-disabled');
+}
+
+// What a repair changed, what still needs a person, and a form to correct the guesses.
+function renderRepair(report, level, message, onNew) {
+  const { repair } = report;
+  const { before } = repair;
+  const heading = (textContent) => el(`h${level + 1}`, { textContent });
+  const review = [...repair.warnings];
+  if (report.issues.some((issue) => issue.id === '5-1')) {
+    review.push('The PDF doesn’t claim to be PDF/UA. That is left out on purpose: add it only after a person has checked the file.');
+  }
+  const section = el('section', { className: 'repair' },
+    el(`h${level}`, { textContent: 'Repaired, needs review' }),
+    before.profile === report.profile ? el('p', {},
+      'Failed checks: ', el('strong', { textContent: `${before.failedChecks.toLocaleString('en')} → ${report.failedChecks.toLocaleString('en')}` }),
+      ` · Issues: ${before.failedRules} → ${report.failedRules}`) : null,
+    el('p', {}, ...(report.original
+      ? ['Made from ', el('a', { href: `/scan?id=${report.original.id}`, textContent: report.original.name }), '.']
+      : ['The original was deleted from the history.']),
+    repair.sameLook ? ' The pages look the same as in the original.' : ''),
+    heading('What was changed'), list(changesOf(repair)),
+    ...(review.length ? [heading('Check this yourself'), list(review)] : []),
+  );
+  if (!report.hasPdf) return section;
+
+  const titleField = el('input', { type: 'text', id: `title-${report.id}`, value: repair.title.value, required: true, maxLength: 500 });
+  const langField = el('select', { id: `lang-${report.id}`, required: true });
+  const codes = new Set([repair.lang.value ?? '', 'nl', 'en', 'de', 'fr', 'es', 'it', 'pt', 'pl', 'tr', 'ar', 'uk']);
+  langField.append(...[...codes].map((code) => el('option', { value: code, textContent: code ? languageName(code) : 'Choose a language' })));
+  const guessed = [repair.title.suggested && 'title', repair.lang.suggested && 'language'].filter(Boolean);
+  const save = el('button', { type: 'submit', className: 'quiet', textContent: 'Save and scan again' });
+  const form = el('form', { noValidate: true },
+    heading('Title and language'),
+    guessed.length ? el('p', { className: 'muted', textContent: `The ${guessed.join(' and ')} ${guessed.length > 1 ? 'are guesses' : 'is a guess'}. Correct what’s wrong.` }) : null,
+    el('div', { className: 'form-row' },
+      el('div', { className: 'field grow' }, el('label', { htmlFor: titleField.id, textContent: 'Document title' }), titleField),
+      el('div', { className: 'field' }, el('label', { htmlFor: langField.id, textContent: 'Language' }), langField),
+      save,
+    ),
+  );
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    runAction(save, message, 'Saving and scanning…', async () => onNew(await api(`/api/scans/${report.id}/details`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: titleField.value, lang: langField.value }),
+    })));
+  });
+  section.append(form, message); // next to the button that was used last
+  return section;
+}
+
 // Everything below the file name, for a new scan and for one from the history.
-// `level` is the heading level for the issue groups.
-export function renderReport(report, level) {
+// `level` is the heading level for the issue groups; `onNew` shows the scan that a repair or re-scan makes.
+export function renderReport(report, level, { config = {}, onNew }) {
+  const statusLine = () => {
+    const line = el('p', { className: 'action-status' });
+    line.setAttribute('role', 'status');
+    return line;
+  };
+  const message = statusLine();
   const nodes = [
     el('p', { className: 'summary', textContent: summarise(report) }),
     el('p', { className: 'muted' }, 'Scanned ', formatDate(report.scannedAt),
       ` · ${report.profileLabel} · ${plural(report.passedRules, 'rule', 'rules')} passed · ${formatSize(report.size)}`),
     report.sourceUrl ? el('p', { className: 'muted source', textContent: `From ${report.sourceUrl}` }) : '',
   ];
-  for (const [label, issues] of Map.groupBy(report.issues, (issue) => issue.categoryLabel)) {
-    nodes.push(el(`h${level}`, { className: 'group', textContent: label }), ...issues.map(renderIssue));
-  }
-
   const download = el('button', { type: 'button', className: 'quiet', textContent: 'Download report (JSON)' });
   download.setAttribute('aria-label', `Download report (JSON): ${report.name}`);
   download.addEventListener('click', () => {
@@ -74,7 +204,46 @@ export function renderReport(report, level) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   });
-  nodes.push(el('div', { className: 'actions' }, download));
+  const actions = el('div', { className: 'actions' }, download);
+  let rescan = '';
+  if (report.hasPdf) {
+    const view = el('button', { type: 'button', className: 'quiet', textContent: report.repair ? 'View repaired PDF' : 'View PDF' });
+    view.setAttribute('aria-label', `${view.textContent}: ${report.name}`);
+    view.addEventListener('click', () => openPdf(report));
+    actions.prepend(view);
+    if (report.repair) {
+      view.after(el('a', { href: `${pdfUrl(report.id)}?download`, textContent: 'Download repaired PDF' }));
+    } else if (config.repair && !report.passed) {
+      const fix = el('button', { type: 'button', className: 'button', textContent: 'Try to repair' });
+      fix.setAttribute('aria-label', `Try to repair: ${report.name}`);
+      fix.addEventListener('click', () => runAction(fix, message,
+        'Repairing and scanning a copy. This can take a few minutes. You can leave this page; the result will be in the history.',
+        async () => onNew(await api(`/api/scans/${report.id}/repair`, { method: 'POST' }))));
+      actions.prepend(fix);
+    }
+    const standard = el('select', { id: `standard-${report.id}` });
+    standard.append(...Object.entries(config.profiles ?? { [report.profile]: report.profileLabel })
+      .map(([value, textContent]) => el('option', { value, textContent, selected: value === report.profile })));
+    const again = el('button', { type: 'button', className: 'quiet', textContent: 'Scan again' });
+    again.setAttribute('aria-label', `Scan again: ${report.name}`);
+    again.addEventListener('click', () => runAction(again, message, 'Scanning…',
+      async () => onNew(await api(`/api/scans/${report.id}/rescan?profile=${standard.value}`, { method: 'POST' }))));
+    rescan = el('div', { className: 'actions rescan' },
+      el('label', { htmlFor: standard.id, textContent: 'Standard' }), standard, again);
+  } else if (report.id) {
+    actions.append(el('span', { className: 'muted', textContent: 'The PDF of this scan isn’t stored.' }));
+  }
+  nodes.push(actions, rescan, message);
+  if (report.repairs?.length) {
+    nodes.push(el('p', { className: 'versions-title' }, el('strong', { textContent: 'Repaired versions' })), list(report.repairs.map((scan) =>
+      el('span', {}, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name }), ', ', formatDate(scan.scannedAt),
+        `, ${plural(scan.failedChecks, 'failed check', 'failed checks')} (${scan.profileLabel})`))));
+  }
+  if (report.repair) nodes.push(renderRepair(report, level, statusLine(), onNew));
+
+  for (const [label, issues] of Map.groupBy(report.issues, (issue) => issue.categoryLabel)) {
+    nodes.push(el(`h${level}`, { className: 'group', textContent: label }), ...issues.map(renderIssue));
+  }
   return nodes;
 }
 

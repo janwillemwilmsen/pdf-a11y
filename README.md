@@ -30,9 +30,20 @@ The server downloads the file and checks it like an upload. Only public addresse
 
 ## History
 
-Every completed check is saved with its file name, date and full result; the PDF itself isn't. Everyone who can sign in sees all scans on `/history`. Scans stay until they are deleted on `/admin`.
+Every completed check is saved with its file name, date, full result and the PDF itself, which can be viewed from the result. Everyone who can sign in can see all scans and PDFs on `/history`. They stay until they are deleted on `/admin`, so keep an eye on disk space. Scans made before PDFs were stored only show the result.
 
-The history is an SQLite database in the Docker volume `scans`. It survives updates and `docker compose down`, but `docker compose down -v` deletes it.
+The history is an SQLite database plus a folder with PDFs, both in the Docker volume `scans`. It survives updates and `docker compose down`, but `docker compose down -v` deletes it.
+
+## Repairing
+
+**Try to repair** makes a repaired copy, scans it and shows the scores before and after. The original always stays. You can switch between both versions in the viewer, download the repaired one, correct its title and language, and scan any stored PDF again, also against another standard.
+
+- Every PDF gets safe fixes: a title and language if they are missing, descriptions for links, tab order and corrected settings. A missing title comes from the file name and a missing language from the text, so check those.
+- Only a PDF **without tags** also gets tags, from [OpenDataLoader Accessure](https://github.com/opendataloader-project/opendataloader-pdf-accessure). It detects headings, lists, tables and images, and makes mistakes. PDFs that already have tags skip this step, because it would replace good tables and image descriptions with guesses.
+- Image descriptions aren't made up: images without one stay listed as an issue.
+- A repaired PDF doesn't claim to be PDF/UA. Add that only after a person has checked it.
+
+Protected PDFs are refused, a digital signature isn't valid in the repaired copy, and a scan without text needs text recognition (OCR) first. Repairs run one at a time and take from a few seconds to a few minutes.
 
 ## Standards
 
@@ -46,10 +57,11 @@ Automated checks don't cover everything. A file that passes still needs a person
 - `server.js` serves the page and passes each upload to veraPDF. It has no npm dependencies.
 - `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles and fixes; add more there.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
-- `lib/store.js` saves the scan history.
+- `lib/store.js` saves the scan history and the PDFs.
+- `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the fixes, `server.py` receives the files. Checking keeps working without it.
 - `verapdf/validator.xml` overrides veraPDF's settings. The image's default lists only one location per failed rule; this lists up to 500.
 
-veraPDF processes uploads inside its container, which has no internet access. The local port is only open to your own computer. Use the Coolify setup below to put it online.
+veraPDF and the repair service process uploads inside their containers, which have no internet access. The local port is only open to your own computer. Use the Coolify setup below to put it online.
 
 ## Deploy on Coolify
 
@@ -59,12 +71,16 @@ veraPDF processes uploads inside its container, which has no internet access. Th
 2. Choose the **Docker Compose** build pack and set the compose file location to `/compose.coolify.yaml`.
 3. Set the environment variables `AUTH_USER`, `AUTH_PASSWORD`, `ADMIN_USER` and `ADMIN_PASSWORD`; `.env` isn't in Git, so Coolify doesn't get it. Use long, random passwords: there is no limit on login attempts.
 4. Give only the `web` service a domain, including the port: `https://pdf.example.com:3000`. The port tells Coolify's proxy where to send traffic; visitors use the address without it. Use `https`, because the login is sent with every request.
-5. Deploy. The server needs about 2 GB of free memory for veraPDF.
+5. Deploy. The server needs about 2 GB of free memory for veraPDF and 1.5 GB for repairs.
 
-`MAX_FILE_MB` and `CONCURRENCY` work here too. Unlike in the local setup, veraPDF may have internet access, because Coolify manages the network.
+`MAX_FILE_MB` and `CONCURRENCY` work here too. Unlike in the local setup, veraPDF and the repair service may have internet access, because Coolify manages the network.
 
 ## Tests
 
 ```
 npm test
+docker compose build repair
+docker run --rm -v "./repair:/src:ro" -w /src pdf-a11y-repair python -B -m unittest test_repair
 ```
+
+The first tests the web app, the last the repairs.
