@@ -11,6 +11,7 @@ import { GUIDE } from '../lib/guidance.js';
 import { createLimiter } from '../lib/limiter.js';
 import { normaliseReport, pageOf, ReportError } from '../lib/report.js';
 import { createStore } from '../lib/store.js';
+import { CRITERIA } from '../lib/wcag.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url)));
 // A store in its own temporary folder, removed when the tests are done.
@@ -273,6 +274,23 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.equal((await call(`/api/scans/${repaired.id}/pages/2`, {}, 'u:wrong')).status, 401);
   assert.equal((await call(`/api/scans/${repaired.id}/pages/x`)).status, 404);
 
+  const page = `/api/scans/${repaired.id}`;
+  const colours = [{ to: '#333333', texts: { p0: [1] } }];
+  const preview = await post(`${page}/pages/2`, { colours });
+  assert.deepEqual([preview.headers.get('content-type'), seen.action, seen.options], ['image/jpeg', '/page', { page: 2, colours }]);
+  assert.equal((await post(`${page}/pages/2`, {})).status, 400);
+  answer.found = [{ text: 'x' }];
+  assert.deepEqual(await (await post(`${page}/find`, { page: 1, text: 'x', other: 1 })).json(), { found: [{ text: 'x' }] });
+  assert.deepEqual([seen.action, seen.options], ['/find', { page: 1, text: 'x' }]);
+  for (const bad of [{ page: 1, text: ' ' }, { page: '1', text: 'x' }, undefined]) assert.equal((await post(`${page}/find`, bad)).status, 400);
+  assert.deepEqual((await (await call(`${page}/measure`)).json()).found, answer.found);
+  assert.equal((await call(`${at}/measure`)).status, 409);
+  const put = (path, body) => call(path, { method: 'PUT', body: JSON.stringify(body) });
+  const checklist = { '1.4.1': { result: 'fail', note: 'Rood' } };
+  assert.deepEqual(await (await put(`${page}/checklist`, { ...checklist, '1.1.1': { result: 'x', note: ' ' }, '9.9.9': { result: 'pass' } })).json(), { checklist });
+  assert.equal((await put(`${page}/checklist`, ['x'])).status, 400);
+  assert.equal((await put(`${at}/checklist`, checklist)).status, 409);
+
   const details = `/api/scans/${repaired.id}/edits`;
   for (const bad of [{ title: ' ', lang: 'nl' }, { title: 'x', lang: '' }, { title: 'x', lang: 'nl"' }, {}]) assert.equal((await post(details, bad)).status, 400);
   answer = { ...answer, title: { value: 'Beter', suggested: false, changed: true }, lang: { value: 'nl', suggested: false, changed: false }, changes: ['C'], warnings: ['D'], imagesWithout: 0, outlineMade: false, sameLook: false };
@@ -281,17 +299,34 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.deepEqual([seen.action, seen.options], ['/edit', { title: 'Beter', lang: 'nl', images, outline: true }]);
   assert.deepEqual([corrected.repair.imagesWithout, corrected.repair.outlineMade, corrected.repair.sameLook], [0, true, false]);
   assert.equal(corrected.repair.title.value, 'Beter');
+  assert.deepEqual([corrected.checklist, original.checklist], [checklist, {}]); // new versions take it along
   assert.deepEqual(corrected.repair.lang, { value: 'nl', suggested: false, changed: true });
   assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A', 'C'], ['D', 'B'], original.id]);
 
   const again = await (await post(`/api/scans/${corrected.id}/rescan?profile=ua2`)).json();
   assert.equal(again.profile, 'ua2');
+  assert.deepEqual(again.checklist, checklist);
   assert.deepEqual(again.repair, corrected.repair);
   assert.equal((await post(`${at}/rescan?profile=x`)).status, 400);
   assert.equal((await (await post(`${at}/rescan`)).json()).profile, 'ua1');
   store.remove(original.id);
   assert.equal((await (await call(`/api/scans/${again.id}`)).json()).original, null);
   assert.equal((await post(`${at}/repair`)).status, 404);
+});
+
+test('the checklist names existing panels, and colours and links are judged by the WCAG rules', async () => {
+  const review = readFileSync(new URL('../public/review.js', import.meta.url), 'utf8');
+  for (const { tab } of CRITERIA) assert.ok(!tab || review.includes(`['${tab}', `), tab);
+  const { contrast, nearestPass, linkProblem, completeAddress } = await import('../public/wcag.js');
+  assert.equal(contrast('#000000', '#ffffff'), 21);
+  assert.equal(nearestPass('#a6a6a6', '#ffffff', 4.5), '#767676');
+  for (const [colour, back, needed, alpha] of [['#73a6d9', '#1a5999', 4.5], ['#ff0000', '#000000', 7], ['#808080', '#808080', 4.5], ['#999999', '#ffffff', 4.5, .8]]) {
+    const found = nearestPass(colour, back, needed, alpha);
+    assert.ok(found && contrast(found, back) >= needed);
+  }
+  for (const vague of ['', 'Lees meer >', 'click here', 'https://x.nl', 'Link in this document']) assert.ok(linkProblem({ description: vague }), vague);
+  for (const clear of ['Lees meer over de workshops', 'Contact']) assert.equal(linkProblem({ description: clear }), '');
+  assert.deepEqual(['example.com/a', 'a@b.nl', 'http://x.nl', 'example', 'mailto:a@b.nl'].map(completeAddress), ['https://example.com/a', 'mailto:a@b.nl', 'http://x.nl', 'example', 'mailto:a@b.nl']);
 });
 
 test('checking works without the repair service', async (t) => {
@@ -321,5 +356,6 @@ test('a history from before repairs existed still opens', async () => {
   assert.equal(store.get('old').original, null);
   const added = await store.add('new.pdf', Buffer.from('%PDF-'), { profileLabel: 'x', passed: false, failedRules: 1, failedChecks: 1 }, 'old');
   assert.equal(added.original.name, 'old.pdf');
+  assert.deepEqual(store.get('old').checklist, {});
   assert.equal(store.list().total, 2);
 });

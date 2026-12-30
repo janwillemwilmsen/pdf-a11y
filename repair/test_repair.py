@@ -6,6 +6,7 @@ import unittest
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
 
+import colours
 import repair
 import review
 
@@ -168,10 +169,10 @@ class ReviewTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.source, self.target = (pathlib.Path(folder.name) / n for n in ('in.pdf', 'out.pdf'))
         rich(self.source)
-        self.seen = review.inspect(self.source)
+        self.seen = repair.inspect(self.source)
 
     def edit(self, **options):
-        return repair.edit(self.source, self.target, options), review.inspect(self.target)
+        return repair.edit(self.source, self.target, options), repair.inspect(self.target)
 
     def test_everything_is_listed_with_its_place(self):
         seen = self.seen
@@ -190,7 +191,7 @@ class ReviewTest(unittest.TestCase):
     def test_corrections_are_applied(self):
         heading, paragraph = (str(b['id']) for b in self.seen['blocks'])
         result, after = self.edit(
-            images={str(self.seen['images'][0]['id']): {'decoration': True}}, links={'0-0': 'Read more'},
+            images={str(self.seen['images'][0]['id']): {'decoration': True}}, links={'0-0': {'description': 'Read more'}},
             headings={heading: 'H1', paragraph: 'H2'}, tables={str(self.seen['tables'][0]['id']): 'row'},
             untagged=[{'page': 1, 'parts': [0], 'as': 'Artifact'}], outline=True)
         self.assertTrue(result['sameLook'])
@@ -216,11 +217,106 @@ class ReviewTest(unittest.TestCase):
     def test_wrong_corrections_are_refused(self):
         heading = str(self.seen['blocks'][0]['id'])
         for edits in ({'images': {heading: {'alt': 'x'}}}, {'images': {'999': {'alt': 'x'}}}, {'headings': {heading: 'Table'}}, {'lists': {heading: 'paragraphs'}},
-                      {'links': {'0-0': ' '}}, {'links': {'5-5': 'x'}}, {'untagged': [{'page': 9, 'parts': [0], 'as': 'P'}]},
+                      {'links': {'0-0': {'description': ' '}}}, {'links': {'5-5': {'description': 'x'}}}, {'untagged': [{'page': 9, 'parts': [0], 'as': 'P'}]},
                       {'untagged': [{'page': 1, 'parts': [0], 'as': 'Table'}]}, {'untagged': [{'page': 1, 'parts': [7], 'as': 'P'}]},
                       {'untagged': [{'page': 1, 'parts': [0], 'as': 'P', 'slot': 6}]}, {'untagged': [{'page': 1, 'parts': [0, 0], 'as': 'P'}]}):
             with self.assertRaises(repair.RepairError):
                 self.edit(**edits)
+
+    def find(self, text, source=None):
+        return repair.phrases.find(source or self.source, {'page': 1, 'text': text})['found']
+
+    def test_links_can_be_changed_and_removed(self):
+        self.assertEqual([l['goes'] for l in self.seen['links']], ['nowhere'])
+        _, after = self.edit(links={'0-0': {'address': 'https://example.com/a b'.replace(' ', 'é')}})
+        self.assertEqual((after['links'][0]['goes'], after['links'][0]['address'], after['links'][0]['description']), ('address', 'https://example.com/a%C3%A9b', 'x'))
+        _, after = self.edit(links={'0-0': {'page': 1}})
+        self.assertEqual((after['links'][0]['goes'], after['links'][0]['toPage']), ('page', 1))
+        result, after = self.edit(links={'0-0': {'remove': True}})
+        self.assertEqual((after['links'], result['changes'][-1]), ([], '1 link was removed'))
+        for bad in ({'address': 'javascript:alert(1)'}, {'address': 'file:///etc/passwd'}, {'address': 'https:// x'}, {'page': 2}, {'page': '1'}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(links={'0-0': bad})
+
+    def test_words_become_a_link_or_another_language(self):
+        title, = self.find('HERE')
+        self.assertEqual((title['text'], title['can'], len(title['boxes'])), ('here', 'all', 1))
+        some, = self.find('ome')
+        self.assertEqual([w['can'] for w in self.find('loose')], ['nothing'])  # not tagged
+        plain = lambda words: {k: words[k] for k in ('page', 'start', 'count', 'text')}
+        result, after = self.edit(newLinks=[{**plain(title), 'description': 'Go', 'address': 'https://example.com'}], phrases=[{**plain(some), 'lang': 'en'}])
+        self.assertTrue(result['sameLook'])
+        self.assertEqual([b['text'] for b in after['blocks']], ['Title here', 'Some text'])
+        self.assertEqual([(l['text'], l['description'], l['address']) for l in after['links'][1:]], [('here', 'Go', 'https://example.com')])
+        with pikepdf.open(self.target) as pdf:
+            elements = review.structure(pdf)
+            layout = review.Layout(review.pdfium.PdfDocument(self.target))
+            self.assertEqual([(e.kind, layout.find(e.refs())[2]) for e in elements if e.kind in ('Link', 'Span')], [('Link', 'here'), ('Span', 'ome')])
+            link = next(e.node for e in elements if e.kind == 'Link')
+            tree = pikepdf.NumberTree(pdf.Root.StructTreeRoot.ParentTree)
+            self.assertTrue(review.same(tree[int(link.K[1].Obj.StructParent)], link))
+            self.assertTrue(review.same(tree[0][int(link.K[0])], link))
+        self.assertEqual([w['can'] for w in self.find('here', self.target)], ['language'])  # already a link
+        # Without the link, everything reads as before.
+        self.source.write_bytes(self.target.read_bytes())
+        _, after = self.edit(links={'0-1': {'remove': True}})
+        self.assertEqual(([b['text'] for b in after['blocks']], len(after['links'])), (['Title here', 'Some text'], 1))
+
+    def test_words_that_changed_or_overlap_are_refused(self):
+        words = {k: v for k, v in self.find('here')[0].items() if k in ('page', 'start', 'count', 'text')}
+        link = {**words, 'description': 'x', 'address': 'https://example.com'}
+        for edits in ({'newLinks': [{**link, 'text': 'other'}]}, {'newLinks': [link, link]}, {'newLinks': [{**link, 'address': ''}]},
+                      {'newLinks': [{**link, 'page': 3}]}, {'phrases': [{**words, 'lang': '?'}]}, {'newLinks': [{**link, 'start': 9999}]}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(**edits)
+
+    def test_every_way_to_show_text_can_be_cut(self):
+        for show, expected in ((b"[(ab) 20 (cd)] TJ", ['[ (a) ] TJ', '[ (b) 20 (c) ] TJ', '[ (d) ] TJ']), (b"14 TL (abcd) '", ['T*', '[ (a) ] TJ', '[ (bc) ] TJ', '[ (d) ] TJ'])):
+            pdf = pikepdf.new()
+            step = list(pikepdf.parse_content_stream(pdf.make_stream(show)))[-1]
+            parts = repair.phrases.split_step(step, [(None, 1), (0, 2), (None, 1)])
+            self.assertEqual([' '.join(pikepdf.unparse_content_stream([s]).decode().split()) for s, _ in parts], expected)
+
+    def test_text_gets_another_language(self):
+        paragraph = str(self.seen['blocks'][1]['id'])
+        _, after = self.edit(langs={paragraph: 'fr'})
+        self.assertEqual([t['lang'] for t in after['tagged']][:2], ['', 'fr'])
+        with self.assertRaises(repair.RepairError):
+            self.edit(langs={paragraph: 'fr"'})
+
+    def test_low_contrast_is_found_and_solved(self):
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            page = pdf.pages[0]
+            # Light text, text in the same colour in a reused block that is drawn at another place, and hidden text.
+            block = pdf.make_stream(b'0.8 g BT /F1 12 Tf 0 0 Td (block) Tj ET', Type=Name.XObject, Subtype=Name.Form, BBox=Array([0, 0, 90, 20]), Resources=page.obj.Resources)
+            page.obj.Resources.XObject = Dictionary(B=pdf.make_indirect(block))
+            page.contents_add(b'q 1 0 0 1 300 500 cm /B Do Q BT 0.8 g /F1 12 Tf 300 600 Td (light) Tj 0 g ( dark) Tj 3 Tr 0.8 g (hidden) Tj ET')
+            pdf.save(self.source)
+        found = repair.measure(self.source)['colours']
+        self.assertEqual([(g['colour'], g['background'], g['needed'], g['count']) for g in found], [('#cccccc', '#e6e6e6', 4.5, 2)])
+        places = {p['text']: p['box'] for p in found[0]['places']}
+        self.assertEqual(set(places), {'light', 'block'})
+        self.assertAlmostEqual(places['block'][0], .5, 1)
+        result, _ = self.edit(colours=[{'to': '#333333', 'texts': found[0]['texts']}])
+        self.assertEqual((result['changes'], result['sameLook'], result['warnings']), (['Colour changed of 2 pieces of text'], False, []))
+        self.assertEqual(repair.measure(self.target)['colours'], [])
+        with pikepdf.open(self.target) as pdf:
+            self.assertIn(b'0.2 0.2 0.2 rg\n(light) Tj\n0.8 g\n0 g\n( dark)', b'\n'.join(l.strip() for l in pdf.pages[0].Contents.read_bytes().splitlines()))
+        for bad in ({'to': 'red', 'texts': {'p0': [0]}}, {'to': '#333333', 'texts': {'p0': [99]}}, {'to': '#333333', 'texts': {'p7': [0]}}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(colours=[bad])
+
+    def test_contrast_follows_wcag(self):
+        for a, b, expected in (((0, 0, 0), (255, 255, 255), 21), ((118, 118, 118), (255, 255, 255), 4.54), ((255, 0, 0), (255, 255, 255), 4.0)):
+            self.assertAlmostEqual(colours.ratio(a, b), expected, 2)
+
+    def test_forgotten_addresses_are_suggested(self):
+        make(self.source, text='Go to "www.example.com/a", or mail a@example.com.')[0].save(self.source)
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            del pdf.pages[0].obj['/Annots']
+            pdf.save(self.source)
+        self.assertEqual([(l['text'], l['address'], l['can']) for l in repair.measure(self.source)['forgottenLinks']], [
+            ('www.example.com/a', 'http://www.example.com/a', 'nothing'), ('a@example.com', 'mailto:a@example.com', 'nothing')])
 
     def test_tagged_content_is_listed_in_reading_order(self):
         self.assertEqual([(t['kind'], t['text'], t['depth']) for t in self.seen['tagged']], [

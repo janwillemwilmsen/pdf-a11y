@@ -104,7 +104,7 @@ function openPdf(report) {
 
 const list = (items) => el('ul', {}, ...items.map((item) => el('li', {}, item)));
 
-function languageName(code) {
+export function languageName(code) {
   try { return new Intl.DisplayNames('en', { type: 'language' }).of(code); } catch { return code; }
 }
 
@@ -137,6 +137,19 @@ export async function runAction(button, message, busy, action) {
     message.textContent = error.message;
   }
   button.removeAttribute('aria-disabled');
+}
+
+// What a person judged in the WCAG checklist of the review screen.
+function renderChecklist({ checklist }, level, criteria = []) {
+  const judged = criteria.filter((item) => checklist?.[item.id]?.result);
+  if (!judged.length) return '';
+  const count = (wanted) => judged.filter((item) => checklist[item.id].result === wanted).length;
+  const noted = criteria.filter((item) => checklist[item.id] && (checklist[item.id].result === 'fail' || checklist[item.id].note));
+  return el('section', { className: 'repair' },
+    el(`h${level}`, { textContent: 'WCAG checklist' }),
+    el('p', {}, `Judged by a person: ${judged.length} of ${criteria.length} points. ${count('pass')} pass, ${count('fail')} fail, ${plural(count('na'), 'doesn’t', 'don’t')} apply.`),
+    noted.length ? list(noted.map(({ id: key, title }) => el('span', {},
+      el('strong', { textContent: `${title} (${key})${{ pass: ': pass', fail: ': fail', na: ': doesn’t apply' }[checklist[key].result] ?? ''}` }), checklist[key].note ? `. ${checklist[key].note}` : ''))) : null);
 }
 
 // What a repair changed, what still needs a person, and a form to correct the guesses.
@@ -247,12 +260,17 @@ export function renderReport(report, level, { config = {}, onNew }) {
     if (report.repair) {
       if (config.repair) actions.prepend(el('a', { className: 'button', href: `/review?id=${report.id}`, textContent: 'Review and fix' }));
       view.after(el('a', { href: `${pdfUrl(report.id)}?download`, textContent: 'Download repaired PDF' }));
-    } else if (config.repair && !report.passed) {
-      const fix = el('button', { type: 'button', className: 'button', textContent: 'Try to repair' });
-      fix.setAttribute('aria-label', `Try to repair: ${report.name}`);
+    } else if (config.repair) {
+      // A file that passes can still have too little contrast or vague links, so it can be reviewed too.
+      const fix = el('button', { type: 'button', className: 'button', textContent: report.passed ? 'Check WCAG in a copy' : 'Try to repair' });
+      fix.setAttribute('aria-label', `${fix.textContent}: ${report.name}`);
       fix.addEventListener('click', () => runAction(fix, message,
-        'Repairing and scanning a copy. This can take a few minutes. You can leave this page; the result will be in the history.',
-        async () => onNew(await api(`/api/scans/${report.id}/repair`, { method: 'POST' }))));
+        `${report.passed ? 'Making' : 'Repairing'} and scanning a copy. This can take a few minutes. You can leave this page; the result will be in the history.`,
+        async () => {
+          const made = await api(`/api/scans/${report.id}/repair`, { method: 'POST' });
+          if (report.passed) location.href = `/review?id=${made.id}`;
+          else onNew(made);
+        }));
       actions.prepend(fix);
     }
     const standard = el('select', { id: `standard-${report.id}` });
@@ -280,6 +298,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
         `, ${plural(scan.failedChecks, 'failed check', 'failed checks')} (${scan.profileLabel})`))));
   }
   if (report.repair) nodes.push(renderRepair(report, level, statusLine(), onNew));
+  nodes.push(renderChecklist(report, level, config.criteria));
 
   for (const [label, issues] of Map.groupBy(report.issues, (issue) => issue.categoryLabel)) {
     nodes.push(el(`h${level}`, { className: 'group', textContent: label }), ...issues.map(renderIssue));

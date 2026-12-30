@@ -187,3 +187,26 @@ summary { padding: .6rem 0; cursor: pointer; }
 code { display: block; color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
 
 @media (forced-colors: active) { .button { border: 1px solid ButtonText; } }
+
+.small { margin-bottom: .6rem; }
+.small label { display: block; margin: 0 0 .2rem; font-size: .92rem; font-weight: 500; }
+.small[hidden], .target .small[hidden] { display: none; }
+.tasks input[type=number] { min-height: 2.75rem; padding: .4rem .6rem; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 6px; }
+.tasks .colour { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.tasks .colour label { flex: 1 0 100%; margin: 0; }
+.tasks .colour input[type=text] { width: 6.5rem; font-family: ui-monospace, monospace; }
+.tasks .colour input[type=color] { width: 2.75rem; height: 2.75rem; padding: 2px; background: var(--surface); border: 1px solid var(--control); border-radius: 6px; cursor: pointer; }
+.tasks [aria-invalid=true] { border-color: var(--fail); }
+.calculator { margin: 1rem 0; padding: 0 1rem .5rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.calculator summary { font-weight: 600; }
+.sample { flex: none; padding: .3rem .7rem; border: 1px solid var(--line); border-radius: 4px; }
+.verdict { margin: 0; }
+.picking { cursor: crosshair; outline: 3px solid var(--accent); }
+.tasks h3 { margin: 1.75rem 0 .75rem; }
+.finder { margin-top: 1rem; }
+.checklist fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.checklist legend { padding: 0; font-weight: 600; }
+.checklist .advice { margin: 0 0 .5rem; background: var(--surface); }
+.results { gap: .4rem 1rem; }
+.results span { display: flex; align-items: center; gap: .35rem; }
+.results input { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--accent); }

@@ -60,7 +60,7 @@
     <h3>WTPDF 1.0</h3>
     <p>“Well-Tagged PDF”, published by the PDF Association in 2024, also for PDF 2.0. This tool checks its <em>accessibility</em> level, which matches PDF/UA-2. Its other level is about <em>reuse</em> of the content, for example by converting it to a web page.</p>
     <h3>WCAG</h3>
-    <p>The Web Content Accessibility Guidelines, used for websites, apps and documents. WCAG also covers things PDF/UA leaves to people, such as colour contrast and clear link texts. This tool doesn’t check WCAG. The two complement each other: PDF/UA says how the file must be built, WCAG what the reader must be able to do.</p>
+    <p>The Web Content Accessibility Guidelines, used for websites, apps and documents. WCAG also covers things PDF/UA leaves to people, such as colour contrast and clear link texts. The scan itself doesn’t check WCAG, but <strong>Review and fix</strong> helps with it: see <a href="#manual">what software can’t check</a>. The two complement each other: PDF/UA says how the file must be built, WCAG what the reader must be able to do.</p>
     <h3>Matterhorn Protocol</h3>
     <p>Not a separate standard, but the PDF Association’s checklist for PDF/UA-1: 136 ways a file can fail. About a third usually need a person to judge.</p>
 
@@ -74,17 +74,26 @@
     <p>So the law generally asks for WCAG, not PDF/UA by name. A PDF that meets PDF/UA covers much of the technical part, but a pass here doesn’t prove that you meet the law.</p>
 
     <h2 id="manual">What software can’t check</h2>
-    <p>A file can pass every check and still be hard to use. A person should answer these questions:</p>
+    <p>A file can pass every check and still be hard to use. The scan only checks PDF/UA, so the points below aren’t in its result.</p>
+    <h3>What Review and fix finds or helps with</h3>
+    <ul>
+      <li><strong>Contrast:</strong> is there enough difference between text and background? It measures all text, suggests colours and changes them. For icons and charts there is a calculator that picks colours from the page.</li>
+      <li><strong>Links:</strong> do they make sense on their own? “Click here” doesn’t. It points out vague descriptions, links that lead nowhere, and addresses in the text that aren’t links. It doesn’t visit web addresses, so check yourself whether they still work.</li>
+      <li><strong>Language:</strong> are parts in another language marked? It recognises Dutch, English, German and French.</li>
+      <li><strong>Reading order and tags:</strong> are they logical, also with columns, side notes and captions? A heading tagged as a paragraph isn’t noticed by the scan.</li>
+      <li><strong>Pages that are only a picture:</strong> it lists them, but text recognition (OCR) has to be done in another program.</li>
+    </ul>
+    <h3>What only a person can judge</h3>
     <ul>
       <li>Does each alternative text say what the image means? “Image 1” passes the check but helps nobody.</li>
-      <li>Is the reading order logical, also with columns, side notes and captions?</li>
-      <li>Are the tags right? A heading tagged as a paragraph isn’t noticed.</li>
-      <li>Is there enough contrast between text and background?</li>
       <li>Is information given by colour alone, for example “the red items are required”?</li>
-      <li>Do link texts make sense on their own? “Click here” doesn’t.</li>
-      <li>Is the title meaningful and the chosen language right?</li>
-      <li>Can the form be filled in with only a keyboard?</li>
+      <li>Do instructions depend on position or shape, for example “see the box on the right”?</li>
+      <li>Is there text inside images?</li>
+      <li>Are the title and headings clear, and is the chosen language right?</li>
+      <li>Can the form be filled in with only a keyboard, and does every field have a clear label?</li>
+      <li>Do videos have captions, and does nothing flash?</li>
     </ul>
+    <p>The <strong>WCAG checklist</strong> in Review and fix goes through these points. Your answers and notes are saved with the scan. They are your judgement, not proof that the file meets WCAG.</p>
     <p>A good test is to listen to the file with a screen reader, such as the free NVDA for Windows or VoiceOver on a Mac.</p>
 
     <h2 id="issues">All issues</h2>

@@ -13,6 +13,8 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 from pikepdf import Array, ContentStreamInstruction, Dictionary, Name, Operator, String
 
+import language
+
 HEADING = re.compile(r'H[1-6]?')
 STANDARD = {'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Figure', 'Formula', 'Table', 'TR', 'TH', 'TD', 'L', 'LI', 'Lbl', 'LBody', 'TOC', 'Link'}
 SHAPES = {'f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*', 'sh'}
@@ -38,6 +40,7 @@ class Element:
     def __init__(self, node, parent, page, kind):
         self.node, self.parent, self.page, self.kind = node, parent, page, kind
         self.children, self.content, self.objects = [], [], 0
+        self.parts = []  # both the children and the content, in reading order
 
     def within(self, kinds):
         up = self.parent
@@ -54,7 +57,14 @@ class Element:
 
     def refs(self):
         """(page, mcid) pairs of all content below this element; mcid is None inside reused content."""
-        return [ref for element in self.descend() for ref in element.content]
+        found, todo = [], [self]
+        while todo:
+            part = todo.pop()
+            if isinstance(part, Element):
+                todo += reversed(part.parts)
+            else:
+                found.append(part)
+        return found
 
 
 def kids(node):
@@ -106,6 +116,7 @@ def structure(pdf):
         if isinstance(node, int):
             if parent and page is not None:
                 parent.content.append((page, node))
+                parent.parts.append(parent.content[-1])
         elif isinstance(node, Dictionary):
             page = page_of(node, page)
             if '/S' not in node:
@@ -113,6 +124,7 @@ def structure(pdf):
                     parent.objects += 1
                 elif parent and '/MCID' in node and page is not None:
                     parent.content.append((page, None if '/Stm' in node else int(node.MCID)))
+                    parent.parts.append(parent.content[-1])
                 continue
             if node.is_indirect:
                 if node.objgen in seen:
@@ -121,6 +133,7 @@ def structure(pdf):
             element = Element(node, parent, page, kind_of(node))
             if parent:
                 parent.children.append(element)
+                parent.parts.append(element)
             found.append(element)
             stack.extend((kid, element, page) for kid in reversed(kids(node)))
     return found
@@ -193,6 +206,17 @@ def clean(text):
     return ' '.join(text.replace('\x02', '-').split())
 
 
+def relative(page, box):
+    """The box as x, y, width and height in fractions of the page as shown, so rotation and cropping are included."""
+    points = []
+    for x, y in ((box[0], box[1]), (box[2], box[3])):
+        px, py = ctypes.c_int(), ctypes.c_int()
+        raw.FPDF_PageToDevice(page.raw, 0, 0, 10000, 10000, 0, x, y, px, py)
+        points.append([min(max(v.value / 10000, 0), 1) for v in (px, py)])
+    (x1, y1), (x2, y2) = points
+    return [round(v, 4) for v in (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))]
+
+
 class Layout:
     """Where tagged content is on the pages, and what it says. Boxes are left, bottom, right, top."""
 
@@ -237,16 +261,7 @@ class Layout:
         return box
 
     def relative(self, index, box):
-        """The box as x, y, width and height in fractions of the page as shown, so rotation and cropping are included."""
-        if box is None:
-            return None
-        page, points = self.page(index)[0], []
-        for x, y in ((box[0], box[1]), (box[2], box[3])):
-            px, py = ctypes.c_int(), ctypes.c_int()
-            raw.FPDF_PageToDevice(page.raw, 0, 0, 10000, 10000, 0, x, y, px, py)
-            points.append([min(max(v.value / 10000, 0), 1) for v in (px, py)])
-        (x1, y1), (x2, y2) = points
-        return [round(v, 4) for v in (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))]
+        return None if box is None else relative(self.page(index)[0], box)
 
 
 # ---- What can be corrected ----
@@ -291,14 +306,6 @@ def cell_details(cell, place):
     where, text = place(cell)
     scope = str(table_attributes(cell.node).Scope)[1:] if is_header(cell) else '?' if cell.kind == 'TH' else ''
     return {**where, 'text': text[:80], 'header': scope, 'colSpan': span(cell, '/ColSpan'), 'rowSpan': span(cell, '/RowSpan')}
-
-
-def link_annotations(pdf):
-    for number, page in enumerate(pdf.pages):
-        annots = page.get('/Annots')
-        for i, annot in enumerate(annots if isinstance(annots, Array) else []):
-            if isinstance(annot, Dictionary) and annot.get('/Subtype') == Name.Link:
-                yield f'{number}-{i}', number, annot
 
 
 # ---- Untagged content ----
@@ -572,7 +579,7 @@ def move_group(element):
     return 'top' if all(up.kind in CONTAINERS for up in ancestors(element, None)) else None
 
 
-def tagged(elements, place):
+def tagged(elements, place, spoken):
     """All tagged content in reading order, in the pieces a person thinks in: a paragraph, a table, a list and its items."""
     found, covered, inside, numbers = [], {}, {}, {id(element): i for i, element in enumerate(elements)}
     for i, element in enumerate(elements):
@@ -590,14 +597,15 @@ def tagged(elements, place):
             group = move_group(element)
             extra = {'group': numbers.get(group, group), 'inside': inside[id(element)]}
             inside[id(element)] = [*inside[id(element)], i]
-            found.append({'id': i, **where, **extra, 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
+            other = '' if element.kind == 'L' else language.guess(text, 3, 2)  # its items are asked one by one
+            found.append({'id': i, **where, **extra, 'lang': str(element.node.get('/Lang', '')), 'guess': other if other and not spoken.lower().startswith(other) else '', 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
                           'text': '' if element.kind == 'L' else text[:200], 'alt': description(element.node)[:200] if picture else ''})
     return found
 
 
 def own_refs(element):
     """The content of a list item without the lists inside it."""
-    return element.content + [ref for child in element.children if child.kind != 'L' for ref in own_refs(child)]
+    return [ref for part in element.parts if not isinstance(part, Element) or part.kind != 'L' for ref in (own_refs(part) if isinstance(part, Element) else [part])]
 
 
 def is_text(element):
@@ -648,7 +656,7 @@ def inspect(source):
     cells_left = 5000  # choosing per cell makes no sense beyond that, and it would make the answer huge
     with pikepdf.open(source) as pdf:
         elements = structure(pdf)
-        images, blocks, tables, links, lists = [], [], [], [], []
+        images, blocks, tables, lists = [], [], [], []
 
         def place(element, refs=None):
             page, box, text = layout.find(element.refs() if refs is None else refs)
@@ -686,24 +694,12 @@ def inspect(source):
         joins = text_before(elements, texts)
         for block in blocks:
             block.update(joinTo=joins.get(block['id']), bullet=bool(BULLET.match(block['text'])))
-        for key, number, annot in link_annotations(pdf):
-            box = None
-            text = ''
-            try:
-                x1, y1, x2, y2 = (float(v) for v in annot.Rect)
-                box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-                text = ' '.join(layout.page(number)[0].get_textpage().get_text_bounded(*box).split())
-            except (AttributeError, KeyError, TypeError, ValueError):
-                pass  # no usable rectangle
-            action = annot.get('/A')
-            links.append({'id': key, 'page': number + 1, 'box': layout.relative(number, box), 'text': text[:200],
-                          'description': str(annot.get('/Contents', '')).strip(),
-                          'address': str(action.get('/URI', ''))[:500] if isinstance(action, Dictionary) else ''})
+        lang = str(pdf.Root.get('/Lang', ''))
         with pdf.open_metadata() as meta:
             title = str(meta.get('dc:title') or '')
-        return {'pages': len(pdf.pages), 'hasTags': bool(elements), 'outline': has_outline(pdf), 'title': title, 'lang': str(pdf.Root.get('/Lang', '')),
-                'lists': lists, 'maybeLists': look_like_lists(elements, texts), 'tagged': tagged(elements, place),
-                'images': images, 'blocks': blocks, 'tables': tables, 'links': links, 'untagged': untagged(layout, kinds, elements)}
+        return {'pages': len(pdf.pages), 'hasTags': bool(elements), 'outline': has_outline(pdf), 'title': title, 'lang': lang,
+                'lists': lists, 'maybeLists': look_like_lists(elements, texts), 'tagged': tagged(elements, place, lang),
+                'images': images, 'blocks': blocks, 'tables': tables, 'untagged': untagged(layout, kinds, elements)}
 
 
 def pdf_version(pdf):
@@ -1116,13 +1112,14 @@ def apply(pdf, source, edits):
         elif str(edit.get('alt', '')).strip():
             element.node.Alt = String(str(edit['alt']).strip()[:2000])
             described += 1
-    links = {key: annot for key, _, annot in link_annotations(pdf)}
-    renamed = 0
-    for key, text in edits.get('links', {}).items():
-        if key not in links or not str(text).strip():
-            raise RepairError('Every link needs a description.')
-        links[key].Contents = String(str(text).strip()[:500])
-        renamed += 1
+    for key, lang in edits.get('langs', {}).items():
+        element = pick(key, '.*')
+        if not re.fullmatch(r'([a-z]{2,3}(-[a-z\d]{2,8})*)?', str(lang), re.I):
+            raise RepairError('Choose a language.')
+        if lang:
+            element.node.Lang = String(lang)
+        elif '/Lang' in element.node:
+            del element.node['/Lang']
     listed, dropped, joined = [], [], {}
     for key, level in edits.get('headings', {}).items():
         element = pick(key, '.*')
@@ -1180,7 +1177,7 @@ def apply(pdf, source, edits):
     for n, one, many in (
         (described, 'image was given a description', 'images were given a description'),
         (len(hidden), 'image was marked as decoration', 'images were marked as decoration'),
-        (renamed, 'link description was changed', 'link descriptions were changed'),
+        (len(edits.get('langs', {})), 'text had its language changed', 'texts had their language changed'),
         (len(edits.get('headings', {})), 'heading or paragraph was changed', 'headings or paragraphs were changed'),
         (len(edits.get('lists', {})), 'list was turned into paragraphs', 'lists were turned into paragraphs'),
         (len(edits.get('tables', {})), 'table had its header cells corrected', 'tables had their header cells corrected'),

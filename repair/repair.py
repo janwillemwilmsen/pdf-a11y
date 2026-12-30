@@ -2,10 +2,12 @@
 
 Actions:
   repair   automatic fixes; option name is the original file name
-  edit     corrections by a person: title, lang and those in review.py
+  edit     corrections by a person: title, lang and those in review.py, colours.py and phrases.py
   inspect  lists what a person can correct
+  measure  lists text with too little contrast, addresses in the text that aren't links, and pages without text
+  find     looks for words; options are page and text
   about    tells the PDF's version and which standards it claims to follow
-  page     draws one page as a JPEG; option page is its number
+  page     draws one page as a JPEG; options are its number (page) and new colours for texts (colours)
 
 A PDF that already has tags keeps them. Only a PDF without tags goes through Accessure, because
 that replaces existing tables and image descriptions with its own guesses.
@@ -20,21 +22,19 @@ import sys
 
 import pikepdf
 import pypdfium2 as pdfium
+import pypdfium2.raw as raw
 from PIL import ImageChops
 from pikepdf import Array, Dictionary, Name, String
 
+import colours
+import language
+import phrases
 import review
 from review import RepairError, plural, structure
 
 JAR = os.environ.get('ACCESSURE_JAR', '/opt/accessure.jar')
 JAVA_TIMEOUT = 200
 LONG_DOCUMENT = 5  # pages; from here on an outline is worth having
-COMMON_WORDS = {
-    'nl': 'de het een en van is dat op te voor met niet zijn je aan ook als naar wordt',
-    'en': 'the and of to is that for with not are you on as it this from be',
-    'de': 'der die das und ist nicht ein eine mit von den zu auf für sich auch wird',
-    'fr': 'le la les et des est une dans pour que qui sur pas avec du au sont',
-}
 
 
 def has_tags(pdf):
@@ -66,12 +66,7 @@ def drop_placeholder_descriptions(pdf):
 
 
 def guess_language(doc):
-    words = collections.Counter()
-    for i in range(min(len(doc), 20)):
-        words.update(re.findall(r'[^\W\d_]+', doc[i].get_textpage().get_text_bounded().lower()))
-    scores = sorted(((sum(words[w] for w in common.split()), lang) for lang, common in COMMON_WORDS.items()), reverse=True)
-    (best, lang), (second, _) = scores[:2]
-    return lang if best >= 5 and best > 1.3 * second else None
+    return language.guess(' '.join(doc[i].get_textpage().get_text_bounded() for i in range(min(len(doc), 20))))
 
 
 def title_from(name):
@@ -111,13 +106,10 @@ def describe_links(pdf, doc):
         for annot in annots:
             if not isinstance(annot, Dictionary) or annot.get('/Subtype') != Name.Link or str(annot.get('/Contents', '')).strip():
                 continue
-            text = ''
-            try:
-                x1, y1, x2, y2 = (float(v) for v in annot.Rect)
+            text, box = '', phrases.rectangle(annot)
+            if box:
                 text_page = text_page or doc[i].get_textpage()
-                text = ' '.join(text_page.get_text_bounded(min(x1, x2) - 1, min(y1, y2) - 1, max(x1, x2) + 1, max(y1, y2) + 1).split())
-            except (AttributeError, KeyError, TypeError, ValueError):
-                pass  # no usable rectangle
+                text = ' '.join(text_page.get_text_bounded(box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1).split())
             action = annot.get('/A')
             address = str(action.get('/URI', '')) if isinstance(action, Dictionary) else ''
             if not text and not address:
@@ -243,25 +235,59 @@ def repair(source, target, options):
 
 
 def edit(source, target, options):
-    warnings = []
+    warnings, changes = [], []
+    recoloured = options.get('colours')
+    if recoloured:
+        copy = target.with_name('recoloured.pdf')
+        n = colours.recolour(source, copy, recoloured)
+        changes.append(f'Colour changed of {plural(n, "piece", "pieces")} of text')
+        source = copy  # only the colours are different, so everything a person pointed at is still where it was
     doc = pdfium.PdfDocument(source)
     with pikepdf.open(source) as pdf:
         title, lang = set_title_and_language(pdf, doc, options)
-        changes, rewritten = review.apply(pdf, source, options)
+        corrected, rewritten = review.apply(pdf, source, options)
+        links = phrases.correct_links(pdf, options.get('links', {}))
         images = review.images_without_description(structure(pdf))
         pdf.save(target)
+    added, pages = phrases.add(target, options.get('newLinks', []), options.get('phrases', []))
+    changes += corrected + links + added
     # Only rewritten pages can look different, and comparing is slow.
-    same_look = compare(source, target, warnings, rewritten)
+    same_look = compare(source, target, warnings, sorted({*rewritten, *pages})) and not recoloured
     return {'title': title, 'lang': lang, 'changes': changes, 'warnings': warnings,
             'imagesWithout': images, 'outlineMade': bool(options.get('outline')), 'sameLook': same_look}
+
+
+def inspect(source):
+    return {**review.inspect(source), 'links': phrases.listed(source)}
+
+
+def measure(source):
+    doc, addresses = colours.numbered(source)
+    empty = [i + 1 for i in range(len(doc)) if doc[i].get_textpage().count_chars() <= 0
+             and any(True for _ in doc[i].get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE], max_depth=3))]
+    return {'colours': colours.contrast(doc, addresses), 'forgottenLinks': phrases.suggest_links(source), 'withoutText': empty}
+
+
+def page(source, target, options):
+    number = int(options['page'])
+    if options.get('colours'):
+        copy = target.with_name('recoloured.pdf')
+        with pikepdf.open(source) as pdf:
+            exists = 1 <= number <= len(pdf.pages)
+        if exists:
+            colours.recolour(source, copy, options['colours'], [number - 1])
+            source = copy
+    return review.render(source, target, number)
 
 
 ACTIONS = {
     'repair': repair,
     'edit': edit,
-    'inspect': lambda source, target, options: review.inspect(source),
+    'inspect': lambda source, target, options: inspect(source),
+    'measure': lambda source, target, options: measure(source),
+    'find': lambda source, target, options: phrases.find(source, options),
     'about': lambda source, target, options: review.about(source),
-    'page': lambda source, target, options: review.render(source, target, int(options['page'])),
+    'page': page,
 }
 
 if __name__ == '__main__':

@@ -1,10 +1,12 @@
 // Lets a person correct a repaired PDF: the page on one side, what needs attention on the other.
 // All corrections are collected in `edits` and saved together as a new version.
 import { api, el, languageSelect, plural, runAction } from './shared.js';
+import { createWcagPanels } from './wcag.js';
 
 const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('id') ?? '';
-const edits = { images: {}, links: {}, headings: {}, lists: {}, tables: {}, moves: [] };
+const edits = { images: {}, links: {}, newLinks: {}, headings: {}, lists: {}, tables: {}, moves: [], colours: {}, langs: {}, phrases: {} };
+const COUNTED = ['images', 'links', 'newLinks', 'headings', 'lists', 'tables', 'colours', 'langs', 'phrases'];
 const LEVELS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'];
 const KINDS = {
   shapes: 'lines, shapes and backgrounds',
@@ -14,7 +16,7 @@ const KINDS = {
   text: 'text',
 };
 const ROLES = [['Artifact', 'Decoration'], ['P', 'Paragraph'], ...LEVELS.map((level) => [level, `Heading ${level[1]}`]), ['LI', 'List item'], ['Figure', 'Image']];
-let scan, items, shownPage, counter = 0;
+let scan, items, wcag, shownPage, counter = 0;
 let loosePages = []; // untagged content per page, see `readLoose`
 let numbering; // gives the items on the page that get a number in the preview, in reading order
 let onPage; // called when another page is shown
@@ -38,13 +40,35 @@ function follow(behavior) {
   frame.scrollTo({ top: top - room, behavior });
 }
 
+// Gets the picture of the page that is shown, with the new colours if there are any.
+async function loadPicture() {
+  const page = shownPage, picture = $('picture'), colours = wcag.colours();
+  picture.parentElement.classList.add('loading');
+  const plain = `/api/scans/${id}/pages/${page}`;
+  if (!colours.length) {
+    picture.src = plain;
+    return;
+  }
+  try {
+    const response = await fetch(plain, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ colours }) });
+    if (!response.ok) throw new Error((await response.json()).error);
+    const reader = new FileReader();
+    reader.readAsDataURL(await response.blob());
+    await new Promise((resolve) => { reader.onload = resolve; });
+    if (page === shownPage && JSON.stringify(colours) === JSON.stringify(wcag.colours())) picture.src = reader.result;
+  } catch (error) {
+    if (page !== shownPage) return;
+    picture.src = plain;
+    $('message').textContent = `The new colours can’t be shown. ${error.message}`;
+  }
+}
+
 // `all` marks everything on the page, so there is no single place to scroll to.
 function show(page, boxes = [], all = false) {
   if (!page) return;
   if (page !== shownPage) {
     shownPage = page;
-    $('picture').parentElement.classList.add('loading');
-    $('picture').src = `/api/scans/${id}/pages/${page}`;
+    loadPicture();
     $('picture').alt = `Page ${page} of the PDF`;
     $('page-title').textContent = `Page ${page} of ${items.pages}`;
     $('previous').setAttribute('aria-disabled', String(page === 1));
@@ -86,15 +110,15 @@ $('picture').addEventListener('error', () => { $('message').textContent = 'This 
 
 // One thing to correct. Working in it, or using its button, shows its place on the page.
 function entry(item, title, ...content) {
-  const boxes = item.boxes ?? [item.box];
+  const go = () => show(item.page, item.boxes ?? [item.box]);
   const button = el('button', { type: 'button', className: 'quiet', textContent: `Show on page ${item.page}` });
   button.setAttribute('aria-label', `Show on page ${item.page}: ${title}`);
   button.addEventListener('click', () => {
-    show(item.page, boxes);
+    go();
     $('frame').scrollIntoView({ block: 'nearest' });
   });
   const node = el('li', { className: 'entry' }, el('div', { className: 'entry-head' }, el('strong', { textContent: title }), item.page ? button : ''), ...content);
-  node.addEventListener('focusin', () => show(item.page, boxes));
+  node.addEventListener('focusin', go);
   return node;
 }
 
@@ -102,7 +126,7 @@ function entry(item, title, ...content) {
 
 function count() {
   const { title, lang } = edits;
-  return ['images', 'links', 'headings', 'lists', 'tables'].reduce((sum, kind) => sum + Object.keys(edits[kind]).length, 0) + new Set(edits.moves.map(([what]) => what)).size
+  return COUNTED.reduce((sum, kind) => sum + Object.keys(edits[kind]).length, 0) + new Set(edits.moves.map(([what]) => what)).size
     + loosePages.flatMap((page) => page.pieces).filter((piece) => piece.as).length + (title !== undefined) + (lang !== undefined) + (edits.outline ? 1 : 0);
 }
 
@@ -245,24 +269,6 @@ function headingsPanel() {
     el('div', { className: 'check' }, outline, el('label', { htmlFor: outline.id, textContent: items.outline
       ? 'Replace the outline (bookmarks) with these headings' : 'Make an outline (bookmarks) from these headings' })),
     list,
-  ];
-}
-
-const weakLink = ({ description }) => !description || /^(https?:|www\.|mailto:)/i.test(description) || description === 'Link in this document';
-
-function linksPanel() {
-  return [
-    paragraph('', 'Say where each link goes, in words that make sense on their own. A bare web address or “click here” doesn’t.'),
-    el('ul', { className: 'entries' }, ...items.links.map((link, i) => {
-      const field = el('input', { type: 'text', id: newId(), maxLength: 500, value: edits.links[link.id] ?? link.description });
-      field.addEventListener('input', () => {
-        const text = field.value.trim();
-        set('links', link.id, text && text !== link.description ? text : undefined);
-      });
-      return entry(link, link.text || `Link ${i + 1}`,
-        link.address ? paragraph('muted source', link.address) : null,
-        el('label', { htmlFor: field.id, textContent: 'Description' }), field);
-    }), items.links.length ? null : el('li', { textContent: 'This PDF has no links.' })),
   ];
 }
 
@@ -782,10 +788,18 @@ function otherPanel() {
     paragraph('', others.length ? 'These can’t be solved on this screen. This is how to fix them in the source document or a PDF editor.' : 'Nothing else was found by the automated checks.'),
     el('ul', { className: 'entries' }, ...others.map((issue) => el('li', { className: 'entry' },
       el('strong', { textContent: issue.title }), paragraph('muted', plural(issue.count, 'place', 'places'), issue.pages.length ? `, page ${issue.pages.slice(0, 10).join(', ')}${issue.pages.length > 10 ? ' and more' : ''}` : ''), issue.fix))),
-    paragraph('', 'Also check what software can’t: is the reading order logical, is there enough contrast, and does nothing depend on colour alone? See ',
-      el('a', { href: '/help#manual', target: '_blank', rel: 'noopener', textContent: 'what software can’t check (opens in a new tab)' }), '.'),
+    paragraph('', 'Also go through the WCAG checklist, for what software can’t judge.'),
   ];
 }
+
+// What the tool already knows about points of the checklist.
+const facts = () => ({
+  '1.1.1': items.images.some(lacksText) ? `${plural(items.images.filter(lacksText).length, 'image has', 'images have')} no description.` : items.images.length ? '' : 'This PDF has no tagged images.',
+  '1.3.1': loosePages.length ? 'Some content isn’t tagged. See Untagged content.' : '',
+  '2.4.2': guess('title') ? `The title “${items.title}” was guessed from the file name.` : `The title is “${edits.title ?? items.title}”.`,
+  '2.4.6': skipped().size ? 'Heading levels are skipped.' : '',
+  '3.1.1': guess('lang') ? 'The language was guessed from the text.' : '',
+});
 
 // The number after each name is what still needs attention.
 const tabs = [
@@ -793,17 +807,21 @@ const tabs = [
   ['Headings', headingsPanel, () => skipped().size],
   ['Lists', listsPanel, () => openSuggestions().length],
   ['Tables', tablesPanel, () => items.tables.filter((table) => headersMissing(table)).length],
-  ['Links', linksPanel, () => items.links.filter((link) => weakLink(link) && !edits.links[link.id]).length],
+  ['Links', () => wcag.linksPanel(), () => wcag.open.links()],
+  ['Contrast', () => wcag.contrastPanel(), () => wcag.open.contrast()],
+  ['Language', () => wcag.languagePanel(), () => wcag.open.language()],
   ['Tagged content', taggedPanel, () => items.blocks.filter(lacksType).length],
   ['Untagged content', untaggedPanel, () => loosePages.flatMap((page) => page.pieces).filter((piece) => !piece.as).length],
   ['Title and language', detailsPanel, () => guess('title') + guess('lang')],
   ['Other issues', otherPanel, () => otherIssues().length],
+  ['WCAG checklist', () => wcag.checklistPanel(), () => wcag.open.checklist()],
 ].map(([label, draw, open]) => ({ label, draw, open, button: el('button', { type: 'button', className: 'quiet' }) }));
 
 // `wanted` is the id of the item to go to.
 function openTab(tab, wanted) {
   for (const { button } of tabs) button.setAttribute('aria-pressed', String(button === tab.button));
   onPage = numbering = undefined;
+  wcag.leave();
   $('numbers').replaceChildren();
   $('panel').replaceChildren(el('h2', { textContent: tab.label }), ...tab.draw(wanted));
   const row = wanted !== undefined && $('panel').querySelector(`[data-id="${wanted}"]`);
@@ -815,11 +833,14 @@ function openTab(tab, wanted) {
 
 $('save').addEventListener('click', () => runAction($('save'), $('message'), 'Saving and scanning…', async () => {
   if (!count()) throw new Error('There are no corrections to save yet.');
-  const { title = items.title, lang = items.lang, ...rest } = edits;
+  if (wcag.problem()) throw new Error(wcag.problem());
+  await wcag.finish();
+  const { title = items.title, lang = items.lang, newLinks, phrases, ...rest } = edits;
+  const plain = (found) => Object.values(found).map(({ boxes, ...words }) => words);
   const made = await api(`/api/scans/${id}/edits`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...rest, title, lang, untagged: looseChoices() }),
+    body: JSON.stringify({ ...rest, title, lang, newLinks: plain(newLinks), phrases: plain(phrases), colours: wcag.colours(), untagged: looseChoices() }),
   });
   saved = true;
   location.href = `/scan?id=${made.id}`;
@@ -827,8 +848,17 @@ $('save').addEventListener('click', () => runAction($('save'), $('message'), 'Sa
 
 try {
   $('back').href = `/scan?id=${encodeURIComponent(id)}`;
-  ({ scan, items } = await api(`/api/scans/${encodeURIComponent(id)}/review`));
+  const [found, { criteria }] = await Promise.all([api(`/api/scans/${encodeURIComponent(id)}/review`), api('/api/config')]);
+  ({ scan, items } = found);
   loosePages = readLoose();
+  wcag = createWcagPanels({
+    id, edits, set, changed, entry, show, newId, paragraph, items, scan, criteria, facts, reload: loadPicture, currentPage: () => shownPage,
+    openTab: (label) => {
+      const tab = tabs.find((other) => other.label === label);
+      openTab(tab);
+      tab.button.focus();
+    },
+  });
   $('name').textContent = `Review and fix: ${scan.name}`;
   document.title = `Review and fix: ${scan.name} – PDF accessibility checker`;
   $('tabs').append(...tabs.map((tab) => tab.button));
@@ -840,6 +870,7 @@ try {
   show(1);
   changed();
   openTab(tabs.find((tab) => tab.open()) ?? tabs[0]);
+  wcag.measure();
 } catch (error) {
   $('status').textContent = error.message;
 }
