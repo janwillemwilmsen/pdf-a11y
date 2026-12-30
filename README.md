@@ -12,6 +12,8 @@ docker compose up -d --build
 
 Open http://localhost:3000. Stop it with `docker compose down`.
 
+The home page explains the app and has the login. Only that page and `/help` are open to everyone; the checker is on `/check`.
+
 ## Settings
 
 These go in `.env`, which Git ignores. Run `docker compose up -d` after changing it.
@@ -23,6 +25,10 @@ These go in `.env`, which Git ignores. Run `docker compose up -d` after changing
 | `PORT` | 3000 | Port on your computer |
 | `MAX_FILE_MB` | 100 | Largest accepted file |
 | `CONCURRENCY` | 2 | Files checked at the same time |
+
+## Signing in
+
+You stay signed in for 14 days, or until you choose **Sign out**. Changing a password in `.env` signs everyone out who used it. After 10 wrong passwords, a visitor has to wait 15 minutes.
 
 ## Checking a web address
 
@@ -76,7 +82,8 @@ The scan checks PDF/UA, not WCAG. A file that passes still needs a person to che
 
 ## How it works
 
-- `server.js` serves the page and passes each upload to veraPDF. It has no npm dependencies.
+- `server.js` serves the pages and passes each upload to veraPDF. It has no npm dependencies.
+- `lib/auth.js` handles signing in and out.
 - `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles, fixes and explanations, for the results and for `/help`.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
 - `lib/store.js` saves the scan history and the PDFs. `lib/wcag.js` holds the points of the WCAG checklist.
@@ -91,8 +98,8 @@ veraPDF and the repair service process uploads inside their containers, which ha
 
 1. Push this folder to a Git repository and add it in Coolify as a new resource.
 2. Choose the **Docker Compose** build pack and set the compose file location to `/compose.coolify.yaml`.
-3. Set the environment variables `AUTH_USER`, `AUTH_PASSWORD`, `ADMIN_USER` and `ADMIN_PASSWORD`; `.env` isn't in Git, so Coolify doesn't get it. Use long, random passwords: there is no limit on login attempts.
-4. Give only the `web` service a domain, including the port: `https://pdf.example.com:3000`. The port tells Coolify's proxy where to send traffic; visitors use the address without it. Use `https`, because the login is sent with every request.
+3. Set the environment variables `AUTH_USER`, `AUTH_PASSWORD`, `ADMIN_USER` and `ADMIN_PASSWORD`; `.env` isn't in Git, so Coolify doesn't get it. Use long, random passwords.
+4. Give only the `web` service a domain, including the port: `https://pdf.example.com:3000`. The port tells Coolify's proxy where to send traffic; visitors use the address without it. Use `https`, so that nobody on the way can read the passwords.
 5. Deploy. The server needs about 2 GB of free memory for veraPDF and 1.5 GB for repairs.
 
 `MAX_FILE_MB` and `CONCURRENCY` work here too. Unlike in the local setup, veraPDF and the repair service may have internet access, because Coolify manages the network.

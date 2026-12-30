@@ -13,10 +13,15 @@ import { cleanChecklist, CRITERIA } from './lib/wcag.js';
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
+  '/check': ['check.html', 'text/html; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
   '/scan': ['scan.html', 'text/html; charset=utf-8'],
   '/help': ['help.html', 'text/html; charset=utf-8'],
   '/admin': ['admin.html', 'text/html; charset=utf-8'],
+  '/home.js': ['home.js', 'text/javascript; charset=utf-8'],
+  '/home.css': ['home.css', 'text/css; charset=utf-8'],
+  '/nav.js': ['nav.js', 'text/javascript; charset=utf-8'],
+  '/contrast.js': ['contrast.js', 'text/javascript; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/history.js': ['history.js', 'text/javascript; charset=utf-8'],
   '/help.js': ['help.js', 'text/javascript; charset=utf-8'],
@@ -27,6 +32,10 @@ const STATIC = {
   '/shared.js': ['shared.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
+
+// What visitors can open without signing in: the home page with the login, and the help page.
+const PUBLIC = new Set(['/', '/help', '/home.js', '/home.css', '/nav.js', '/contrast.js', '/help.js', '/shared.js', '/style.css',
+  '/api/guide', '/api/session', '/api/login', '/api/logout']);
 
 const HEADERS = {
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -45,10 +54,9 @@ function cleanName(name) {
 }
 
 class HttpError extends Error {
-  constructor(status, message, realm) {
+  constructor(status, message) {
     super(message);
     this.status = status;
-    this.realm = realm;
   }
 }
 
@@ -66,8 +74,7 @@ async function readBody(req, maxBytes) {
 }
 
 export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, concurrency = 2, timeoutMs = 280_000, authUser, authPassword, adminUser, adminPassword, download = downloadPdf }) {
-  const isUser = createAuth(authUser, authPassword);
-  const isAdmin = createAuth(adminUser, adminPassword, 'ADMIN');
+  const auth = createAuth({ store, authUser, authPassword, adminUser, adminPassword });
   const limit = createLimiter(concurrency);
   const limitRepairs = createLimiter(1); // needs a lot of memory
   const maxBytes = maxFileMb * 1024 * 1024;
@@ -285,16 +292,25 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
   }
 
   function authorise(req, pathname) {
-    const { authorization } = req.headers;
     const needsAdmin = /^\/admin(\/|$)/.test(pathname);
-    if (needsAdmin && !isAdmin) throw new HttpError(403, 'The admin page is off. Set ADMIN_USER and ADMIN_PASSWORD to use it.');
-    // The admin login also works everywhere else, so an admin signs in only once.
-    if (isAdmin?.(authorization)) return;
-    if (needsAdmin) throw new HttpError(401, 'Sign in as admin.', 'PDF accessibility checker admin');
-    if (isUser && !isUser(authorization)) throw new HttpError(401, 'Sign in to use this tool.', 'PDF accessibility checker');
+    if (needsAdmin && !auth.logins.admin) throw new HttpError(403, 'The admin page is off. Set ADMIN_USER and ADMIN_PASSWORD to use it.');
+    const role = auth.role(req);
+    if (needsAdmin ? role !== 'admin' : !role && !PUBLIC.has(pathname)) {
+      throw new HttpError(401, needsAdmin ? 'Sign in as admin.' : 'You’re signed out. Open the home page in another tab, sign in, and try again here.');
+    }
   }
 
-  // Browsers attach a saved login to requests from other sites too, so refuse changes from there.
+  async function signIn(req) {
+    let input;
+    try { input = JSON.parse(await readBody(req, 16 * 1024)); } catch { /* reported below */ }
+    if (typeof input?.user !== 'string' || typeof input.password !== 'string') throw new HttpError(400, 'Enter your user name and password.');
+    const session = auth.signIn(req, input.user, input.password);
+    if (session?.wait) throw new HttpError(429, 'Too many wrong passwords. Wait 15 minutes and try again.');
+    if (!session) throw new HttpError(401, 'This user name or password isn’t right.');
+    return session;
+  }
+
+  // The session cookie can come along with requests from other sites, so refuse changes from there.
   function refuseCrossSite(req) {
     const site = req.headers['sec-fetch-site'];
     if (req.method !== 'GET' && site && site !== 'same-origin') throw new HttpError(403, 'Requests from other sites aren’t allowed.');
@@ -345,8 +361,21 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       const route = `${req.method} ${url.pathname}`;
       // The health check stays open for Docker and Coolify; it reveals nothing about files.
       if (route === 'GET /api/health') return send(200, await health());
-      authorise(req, url.pathname);
+      try {
+        authorise(req, url.pathname);
+      } catch (error) {
+        // A page leads to the login, and from there back to that page.
+        const isPage = req.method === 'GET' && STATIC[url.pathname]?.[0].endsWith('.html');
+        if (error.status !== 401 || !isPage) throw error;
+        return send(302, '', undefined, { Location: `/?next=${encodeURIComponent(url.pathname + url.search)}#login` });
+      }
       refuseCrossSite(req);
+      if (route === 'GET /api/session') return send(200, { role: auth.role(req), logins: auth.logins });
+      if (route === 'POST /api/login') {
+        const { role, cookie } = await signIn(req);
+        return send(200, { role }, undefined, { 'Set-Cookie': cookie });
+      }
+      if (route === 'POST /api/logout') return send(200, {}, undefined, { 'Set-Cookie': auth.signOut(req) });
       if (route === 'POST /api/validate') return send(200, await validate(req, res, url, fromUpload));
       if (route === 'POST /api/validate-url') return send(200, await validate(req, res, url, fromUrl));
       if (route === 'GET /api/scans') return send(200, listScans(url));
@@ -381,7 +410,6 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       // Close when the upload wasn't fully read, so the rest isn't parsed as a new request.
       send(status, { error: message }, undefined, {
         ...(req.complete ? {} : { Connection: 'close' }),
-        ...(error.realm ? { 'WWW-Authenticate': `Basic realm="${error.realm}", charset="UTF-8"` } : {}),
       });
     }
   });

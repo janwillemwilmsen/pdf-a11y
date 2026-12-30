@@ -1,27 +1,16 @@
 // The panels of the review screen for what WCAG asks and the automated checks don't cover:
 // contrast, links, language and the checklist. review.js passes in what they share with the other panels.
+import { channels, contrast, formatRatio } from './contrast.js';
 import { api, el, languageName, languageSelect, plural } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 
 // ---- Colours ----
 
-const channels = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const toHex = (parts) => `#${parts.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
 const isColour = (text) => /^#[\da-f]{6}$/i.test(text);
 
-function luminance(hex) {
-  const [r, g, b] = channels(hex).map((v) => (v / 255 <= .04045 ? v / 255 / 12.92 : ((v / 255 + .055) / 1.055) ** 2.4));
-  return .2126 * r + .7152 * g + .0722 * b;
-}
-
-export function contrast(a, b) {
-  const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
-  return (light + .05) / (dark + .05);
-}
-
 const mix = (a, b, part) => toHex(channels(a).map((v, i) => v + (channels(b)[i] - v) * part));
-const formatRatio = (value) => `${(Math.floor(value * 100) / 100).toLocaleString('en')} to 1`; // rounding up could hide a failure
 
 // The colour closest to `colour` that has enough contrast: a darker or a lighter shade of it. `alpha` is how opaque the text is.
 export function nearestPass(colour, background, needed, alpha = 1) {

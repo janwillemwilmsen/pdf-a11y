@@ -35,6 +35,12 @@ async function setup(t, reply, options = {}) {
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
   return (body, query = '?profile=ua1') => fetch(`${base}/api/validate${query}`, { method: 'POST', body });
 }
+// Signs in like the home page does and returns the headers for the next requests. `login` is user:password.
+async function signIn(base, login) {
+  const [user, ...password] = login.split(':');
+  const res = await fetch(`${base}/api/login`, { method: 'POST', body: JSON.stringify({ user, password: password.join(':') }) });
+  return { Cookie: (res.headers.get('set-cookie') ?? '').split(';')[0] };
+}
 const json = (data) => (req, res) => res.end(JSON.stringify(data));
 
 test('page numbers are 1-based and absent for document-level contexts', () => {
@@ -104,21 +110,70 @@ test('veraPDF problems surface as errors', async (t) => {
   assert.equal((await slow('%PDF-')).status, 504);
 });
 
-test('login protects everything except the health check', async (t) => {
+test('login protects everything except the home page, help and the health check', async (t) => {
   const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
-  const app = createServer({ store: tempStore(), verapdfUrl: await listen(upstream), authUser: 'jan', authPassword: 'pä:ss' });
+  const store = tempStore();
+  const logins = { authUser: 'jan', authPassword: 'pä:ss', adminUser: 'baas', adminPassword: 'q' };
+  const app = createServer({ store, verapdfUrl: await listen(upstream), ...logins });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
-  const as = (login) => ({ headers: { Authorization: `Basic ${Buffer.from(login).toString('base64')}` } });
+  const get = (path, headers = {}) => fetch(base + path, { headers, redirect: 'manual' });
+  const login = (body, headers) => fetch(`${base}/api/login`, { method: 'POST', headers, body: JSON.stringify(body) });
+  const role = async (headers) => (await (await get('/api/session', headers)).json()).role;
 
-  for (const path of ['/', '/app.js', '/api/config']) assert.equal((await fetch(base + path)).status, 401);
+  for (const path of ['/', '/help', '/home.js', '/style.css', '/api/guide', '/api/health']) assert.equal((await get(path)).status, 200, path);
+  for (const path of ['/app.js', '/review.js', '/api/config', '/api/scans', '/admin/api/scans']) assert.equal((await get(path)).status, 401, path);
+  for (const [path, next] of [['/check', '%2Fcheck'], ['/history', '%2Fhistory'], ['/scan?id=1', '%2Fscan%3Fid%3D1'], ['/admin', '%2Fadmin']]) {
+    const res = await get(path);
+    assert.deepEqual([res.status, res.headers.get('location')], [302, `/?next=${next}#login`]);
+  }
   const denied = await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-' });
   assert.equal(denied.status, 401);
-  assert.match(denied.headers.get('www-authenticate'), /^Basic /);
-  for (const login of ['jan:wrong', 'x:pä:ss', '', 'jan:']) assert.equal((await fetch(base, as(login))).status, 401);
-  assert.equal((await fetch(`${base}/api/health`)).status, 200);
-  assert.equal((await fetch(base, as('jan:pä:ss'))).status, 200);
-  assert.equal((await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-', ...as('jan:pä:ss') })).status, 200);
+  assert.equal(denied.headers.get('www-authenticate'), null); // that would bring back the browser's own popup
+  for (const [user, password] of [['jan', 'wrong'], ['x', 'pä:ss'], ['', ''], ['jan', 'q']]) assert.equal((await login({ user, password })).status, 401);
+  for (const bad of [null, {}, { user: 'jan' }, { user: 'jan', password: ['pä:ss'] }]) assert.equal((await login(bad)).status, 400);
+  assert.equal((await login({ user: 'jan', password: 'pä:ss' }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+
+  const res = await login({ user: 'jan', password: 'pä:ss' });
+  assert.deepEqual(await res.json(), { role: 'user' });
+  assert.match(res.headers.get('set-cookie'), /^session=[\w-]{43}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=\d+$/);
+  assert.match((await login({ user: 'jan', password: 'pä:ss' }, { 'X-Forwarded-Proto': 'https' })).headers.get('set-cookie'), /; Secure$/);
+  const jan = { Cookie: `other=1; ${res.headers.get('set-cookie').split(';')[0]}` };
+  assert.equal(await role(jan), 'user');
+  assert.equal((await get('/check', jan)).status, 200);
+  assert.equal((await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-', headers: jan })).status, 200);
+  assert.equal((await get('/admin', jan)).status, 302);
+  assert.equal((await get('/admin/api/scans', jan)).status, 401);
+  assert.equal(await role({ Cookie: `session=${'a'.repeat(43)}` }), null);
+
+  // Sessions survive a restart, but not another password or signing out.
+  const later = createServer({ store, verapdfUrl: 'http://x', ...logins });
+  const changed = createServer({ store, verapdfUrl: 'http://x', ...logins, authPassword: 'new' });
+  t.after(() => { for (const s of [later, changed]) { s.close(); s.closeAllConnections(); } });
+  assert.equal((await fetch(`${await listen(later)}/api/scans`, { headers: jan })).status, 200);
+  assert.equal((await fetch(`${await listen(changed)}/api/scans`, { headers: jan })).status, 401);
+  assert.match((await fetch(`${base}/api/logout`, { method: 'POST', headers: jan })).headers.get('set-cookie'), /^session=; .*Max-Age=0/);
+  assert.equal(await role(jan), null);
+});
+
+test('guessing passwords is stopped per visitor', async (t) => {
+  const app = createServer({ store: tempStore(), verapdfUrl: 'http://x', authUser: 'u', authPassword: 'p' });
+  const base = await listen(app);
+  t.after(() => { app.close(); app.closeAllConnections(); });
+  const login = async (password, from) => (await fetch(`${base}/api/login`, { method: 'POST', headers: { 'X-Forwarded-For': from }, body: JSON.stringify({ user: 'u', password }) })).status;
+  for (let i = 0; i < 10; i++) assert.equal(await login('x', `10.0.0.${i}, 1.1.1.1`), 401); // the first address can be made up
+  assert.equal(await login('p', '1.1.1.1'), 429);
+  assert.equal(await login('p', '2.2.2.2'), 200);
+});
+
+test('without a login everything is open, except the admin page', async (t) => {
+  const app = createServer({ store: tempStore(), verapdfUrl: 'http://x', adminUser: 'a', adminPassword: 'q' });
+  const base = await listen(app);
+  t.after(() => { app.close(); app.closeAllConnections(); });
+  assert.deepEqual(await (await fetch(`${base}/api/session`)).json(), { role: 'user', logins: { user: false, admin: true } });
+  assert.equal((await fetch(`${base}/history`)).status, 200);
+  assert.equal((await fetch(`${base}/admin`, { redirect: 'manual' })).status, 302);
+  assert.equal((await fetch(`${base}/admin`, { headers: await signIn(base, 'a:q') })).status, 200);
 });
 
 test('a half-configured login refuses to start', () => {
@@ -132,8 +187,9 @@ test('scans are saved with their date, listed, opened and deleted by the admin o
   const app = createServer({ store, verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p', adminUser: 'a', adminPassword: 'q' });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
+  const sessions = { 'u:p': await signIn(base, 'u:p'), 'a:q': await signIn(base, 'a:q') };
   const call = (path, login, method = 'GET', headers = {}, body) =>
-    fetch(base + path, { method, body, headers: { ...headers, ...(login && { Authorization: `Basic ${btoa(login)}` }) } });
+    fetch(base + path, { method, body, redirect: 'manual', headers: { ...headers, ...sessions[login] } });
   const upload = (name) => call('/api/validate', 'u:p', 'POST', { 'X-File-Name': name }, '%PDF-').then((r) => r.json());
 
   const first = await upload(encodeURIComponent('Jaarverslag é\n.pdf'));
@@ -151,7 +207,7 @@ test('scans are saved with their date, listed, opened and deleted by the admin o
 
   const target = `/admin/api/scans/${first.id}`;
   assert.equal((await call('/api/scans')).status, 401);
-  for (const path of ['/admin', '/admin/', '/admin/api/scans']) assert.equal((await call(path, 'u:p')).status, 401);
+  for (const path of ['/admin/', '/admin/api/scans']) assert.equal((await call(path, 'u:p')).status, 401);
   assert.equal((await call(target, 'u:p', 'DELETE')).status, 401);
   assert.equal((await call(target, 'a:q', 'DELETE', { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
   assert.equal(store.list().total, 2);
@@ -194,7 +250,8 @@ test('the PDF can be opened by users and is deleted with its scan', async (t) =>
   const app = createServer({ store, verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p', adminUser: 'a', adminPassword: 'q' });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
-  const call = (path, login, options) => fetch(base + path, { ...options, headers: { 'X-File-Name': 'it%27s%20%C3%A9.pdf', ...(login && { Authorization: `Basic ${btoa(login)}` }) } });
+  const sessions = { 'u:p': await signIn(base, 'u:p'), 'a:q': await signIn(base, 'a:q') };
+  const call = (path, login, options) => fetch(base + path, { ...options, headers: { 'X-File-Name': 'it%27s%20%C3%A9.pdf', ...sessions[login] } });
   const upload = async (body) => (await call('/api/validate', 'u:p', { method: 'POST', body })).json();
 
   const scan = await upload('%PDF-1.7 one');
@@ -239,7 +296,8 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   const app = createServer({ store, verapdfUrl: await listen(upstream), repairUrl: await listen(service), authUser: 'u', authPassword: 'p' });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream, service]) { s.close(); s.closeAllConnections(); } });
-  const call = (path, options, login = 'u:p') => fetch(base + path, { ...options, headers: { ...options?.headers, Authorization: `Basic ${btoa(login)}` } });
+  const sessions = { 'u:p': await signIn(base, 'u:p') };
+  const call = (path, options, login = 'u:p') => fetch(base + path, { ...options, headers: { ...options?.headers, ...sessions[login] } });
   const post = (path, body) => call(path, { method: 'POST', body: body && JSON.stringify(body) });
   const original = await (await call('/api/validate', { method: 'POST', body: '%PDF-original', headers: { 'X-File-Name': 'Verslag%20%C3%A9.pdf' } })).json();
   const at = `/api/scans/${original.id}`;
@@ -317,7 +375,8 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
 test('the checklist names existing panels, and colours and links are judged by the WCAG rules', async () => {
   const review = readFileSync(new URL('../public/review.js', import.meta.url), 'utf8');
   for (const { tab } of CRITERIA) assert.ok(!tab || review.includes(`['${tab}', `), tab);
-  const { contrast, nearestPass, linkProblem, completeAddress } = await import('../public/wcag.js');
+  const { nearestPass, linkProblem, completeAddress } = await import('../public/wcag.js');
+  const { contrast } = await import('../public/contrast.js');
   assert.equal(contrast('#000000', '#ffffff'), 21);
   assert.equal(nearestPass('#a6a6a6', '#ffffff', 4.5), '#767676');
   for (const [colour, back, needed, alpha] of [['#73a6d9', '#1a5999', 4.5], ['#ff0000', '#000000', 7], ['#808080', '#808080', 4.5], ['#999999', '#ffffff', 4.5, .8]]) {

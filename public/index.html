@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#ff4b1f">
+  <meta name="description" content="Check PDF files for accessibility, repair them, and review what software can’t judge.">
+  <title>PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/home.css">
+  <script type="module" src="/home.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the content</a>
+  <header class="top">
+    <a class="brand" href="/" aria-current="page">PDF accessibility checker</a>
+    <nav aria-label="Main">
+      <a href="#difference">Listen</a>
+      <a href="#features">Features</a>
+      <a href="/help">Help</a>
+      <a href="#login" id="to-login">Sign in</a>
+    </nav>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="title">
+      <div class="claim">
+        <h1 id="title">Can everyone read your PDF?</h1>
+        <p>A page can look perfect and still be silence, or noise, to someone who listens to it. Check your PDFs, repair them, and fix the rest next to a preview of the page.</p>
+      </div>
+
+      <section class="login" id="login" aria-labelledby="login-title" tabindex="-1">
+        <h2 id="login-title">Sign in</h2>
+        <p id="login-why" hidden></p>
+        <form id="login-form" novalidate>
+          <label for="user">User name</label>
+          <input id="user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+          <label for="password">Password</label>
+          <div class="secret">
+            <input id="password" name="password" type="password" autocomplete="current-password" required>
+            <button type="button" id="reveal" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+          <p id="login-error" class="problem" role="alert"></p>
+          <button type="submit" class="go" id="submit">Sign in</button>
+        </form>
+        <div id="welcome" hidden>
+          <p id="welcome-text"></p>
+          <a class="go" href="/check">Check a PDF</a>
+          <p class="more"><a href="/history">History</a> <a href="/admin" id="to-admin">Admin</a> <button type="button" id="sign-out">Sign out</button></p>
+        </div>
+      </section>
+
+      <div class="band">
+        <canvas class="voice" aria-hidden="true"></canvas>
+        <button type="button" id="motion" aria-pressed="false">Pause animation</button>
+      </div>
+    </section>
+
+    <section class="difference" id="difference" aria-labelledby="difference-title">
+      <div class="intro">
+        <h2 id="difference-title">Hear the difference</h2>
+        <p>Both files below look exactly the same. Only one has tags: invisible labels that say what is a heading, a table or an image.</p>
+      </div>
+      <div class="stage">
+        <figure class="sheet">
+          <div class="paper" id="paper" aria-hidden="true">
+            <p class="paper-title" data-part="title">Museum guide</p>
+            <div class="picture" data-part="image"><svg viewBox="0 0 240 90"><path d="M0 90 70 22 112 62 150 34 240 90Z"/><path d="M178 8h22v22h-22z"/></svg></div>
+            <p data-part="text">Entry is free for anyone under 18.</p>
+            <table>
+              <tbody>
+                <tr><th></th><th data-part="open">Open</th><th data-part="close">Close</th></tr>
+                <tr><th data-part="sat">Saturday</th><td data-part="sat-open">10:00</td><td data-part="sat-close">17:00</td></tr>
+                <tr><th data-part="sun">Sunday</th><td data-part="sun-open">12:00</td><td data-part="sun-close">16:00</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>What you see, with or without tags: a small museum guide with a title, a picture, a sentence and a table of opening hours.</figcaption>
+        </figure>
+        <div class="reading">
+          <div class="switch" role="group" aria-label="Kind of file">
+            <button type="button" data-file="untagged" aria-pressed="true">Without tags</button>
+            <button type="button" data-file="tagged" aria-pressed="false">With tags</button>
+          </div>
+          <h3 id="heard">What a screen reader may say</h3>
+          <ol id="lines" aria-labelledby="heard"></ol>
+          <button type="button" class="go" id="listen">Listen</button>
+          <p class="small">An example. Screen readers differ in what they say exactly.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="why" aria-labelledby="why-title">
+      <h2 id="why-title">Why it matters</h2>
+      <p class="figure"><strong>1 in 6</strong> <span>people in the world live with a significant disability, says the <a href="https://www.who.int/news-room/fact-sheets/detail/disability-and-health">World Health Organization</a>.</span></p>
+      <ul class="reasons">
+        <li><h3>People rely on it</h3><p>Blind people listen to a PDF or read it in braille. Others need large letters, strong contrast or a keyboard. Without tags they lose the order, the tables and the images.</p></li>
+        <li><h3>The law asks for it</h3><p>In the EU, public bodies must make their documents accessible. Since 28 June 2025, many businesses have to do so too, such as online shops and banks. <a href="/help#law">Read about the law</a></p></li>
+        <li><h3>Everyone gains</h3><p>Good structure also helps on a phone, in search, when copying text, and when software reads the file for you.</p></li>
+      </ul>
+    </section>
+
+    <section class="features" id="features" aria-labelledby="features-title">
+      <h2 id="features-title">From broken to readable</h2>
+      <ol class="steps">
+        <li><h3>Check</h3><p>Drop your files or paste a web address. More than 100 rules of PDF/UA-1 are checked, or the newer PDF/UA-2 and WTPDF. Every issue comes with its page and a plain explanation of how to fix it.</p></li>
+        <li><h3>Repair</h3><p>One button makes a repaired copy: tags, a title, the language, link descriptions, bookmarks. The original stays, and you see the score before and after.</p></li>
+        <li><h3>Review</h3><p>Go through what’s left, next to a preview of the page: image descriptions, headings, lists, tables, links, contrast, languages and the reading order.</p></li>
+        <li><h3>Judge</h3><p>Software can’t decide whether a description makes sense. A checklist of 19 WCAG points helps you do it, and keeps your notes with the result.</p></li>
+      </ol>
+
+      <div class="tries">
+        <section class="try" aria-labelledby="contrast-title">
+          <h3 id="contrast-title">Find the point where text becomes readable</h3>
+          <p>WCAG asks for a contrast of 4.5 to 1. The checker measures all text and suggests a colour that passes.</p>
+          <p class="specimen" id="specimen">Closed on Mondays</p>
+          <label for="shade">Darkness of the text</label>
+          <input type="range" id="shade" min="0" max="100" value="22">
+          <p class="score"><output id="ratio" for="shade"></output></p>
+        </section>
+        <section class="try" aria-labelledby="order-title">
+          <h3 id="order-title">Put the page in the right order</h3>
+          <p>A screen reader follows the order in the file, not the one on the page. With numbers on the page, you see what goes wrong and move it.</p>
+          <div class="route" id="route">
+            <svg viewBox="0 0 320 200" role="img" aria-labelledby="route-text">
+              <title id="route-text">A page with a title and two columns, read in the wrong order.</title>
+              <g class="blocks"><path d="M0 0h320v36H0z"/><path d="M0 52h150v64H0z"/><path d="M0 132h150v68H0z"/><path d="M170 52h150v64H170z"/><path d="M170 132h150v68H170z"/></g>
+              <polyline id="path" points=""/>
+              <g id="stops"></g>
+            </svg>
+          </div>
+          <button type="button" class="go" id="sort">Fix the order</button>
+          <p id="order-status" class="small" role="status"></p>
+        </section>
+      </div>
+    </section>
+
+    <section class="honest" aria-labelledby="honest-title">
+      <h2 id="honest-title">What a pass doesn’t mean</h2>
+      <p>No tool can prove that a PDF is accessible. Software finds missing tags and low contrast. Whether the text makes sense when you listen to it, only a person can tell. The help page explains the standards, every issue the checker knows, and what you need to check yourself.</p>
+      <p><a class="go" href="/help">Read the help page</a></p>
+    </section>
+  </main>
+
+  <footer>
+    <nav aria-label="Footer"><a href="/help">Help</a> <a href="#login">Sign in</a> <a href="#main">Back to the top</a></nav>
+    <div class="wordmark">
+      <canvas class="voice" aria-hidden="true"></canvas>
+      <svg viewBox="0 0 660 120" role="img" aria-label="PDF A11Y">
+        <path fill-rule="evenodd" d="M-2-2H662V122H-2Z
+          M10 10V110H32V72H71L88 55V27L71 10ZM32 30H60L66 36V46L60 52H32Z
+          M102 10V110H157L182 85V35L157 10ZM124 30H148L160 42V78L148 90H124Z
+          M196 10V110H218V72H252L264 52H218V30H262L274 10Z
+          M306 110V40L336 10H362L392 40V110H370V84H328V110ZM328 64H370V48L354 30H344L328 48Z
+          M408 34 432 10H456V110H434V40L408 50Z
+          M474 34 498 10H522V110H500V40L474 50Z
+          M536 10H562L593 48 624 10H650L604 68V110H582V68Z"/>
+      </svg>
+    </div>
+  </footer>
+</body>
+</html>

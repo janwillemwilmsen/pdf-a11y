@@ -77,7 +77,8 @@ test('checking a URL saves the scan with its source; login and input are checked
   const app = createServer({ store, verapdfUrl, authUser: 'u', authPassword: 'p', download: (url, options) => downloadPdf(url, { ...options, ...local }) });
   const base = `http://127.0.0.1:${await listen(app)}`;
   t.after(() => { app.close(); app.closeAllConnections(); store.close(); rmSync(dir, { recursive: true, force: true }); });
-  const post = (body, headers = { Authorization: `Basic ${btoa('u:p')}` }) => fetch(`${base}/api/validate-url?profile=ua1`, { method: 'POST', headers, body });
+  const login = await fetch(`${base}/api/login`, { method: 'POST', body: JSON.stringify({ user: 'u', password: 'p' }) });
+  const post = (body, headers = { Cookie: login.headers.get('set-cookie').split(';')[0] }) => fetch(`${base}/api/validate-url?profile=ua1`, { method: 'POST', headers, body });
 
   assert.equal((await post(JSON.stringify({ url: files }), {})).status, 401);
   assert.equal((await post('not json')).status, 400);
