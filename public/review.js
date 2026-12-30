@@ -4,7 +4,7 @@ import { api, el, languageSelect, plural, runAction } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('id') ?? '';
-const edits = { images: {}, links: {}, headings: {}, lists: {}, tables: {} };
+const edits = { images: {}, links: {}, headings: {}, lists: {}, tables: {}, moves: [] };
 const LEVELS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'];
 const KINDS = {
   shapes: 'lines, shapes and backgrounds',
@@ -16,6 +16,7 @@ const KINDS = {
 const ROLES = [['Artifact', 'Decoration'], ['P', 'Paragraph'], ...LEVELS.map((level) => [level, `Heading ${level[1]}`]), ['LI', 'List item'], ['Figure', 'Image']];
 let scan, items, shownPage, counter = 0;
 let loosePages = []; // untagged content per page, see `readLoose`
+let numbering; // gives the items on the page that get a number in the preview, in reading order
 let onPage; // called when another page is shown
 let saved = false;
 
@@ -61,6 +62,13 @@ function show(page, boxes = [], all = false) {
     for (const [key, value] of Object.entries({ x: x - .003, y: y - .003, width: width + .006, height: height + .006 })) mark.setAttribute(key, value);
     return mark;
   }));
+  $('numbers').replaceChildren(...(numbering?.() ?? []).map((item, i) => {
+    if (!item.box) return '';
+    const label = el('span', { textContent: i + 1, className: !all && boxes.includes(item.box) ? 'current' : '' });
+    label.style.left = `clamp(1.6rem, ${item.box[0] * 100}%, calc(100% - .8rem))`;
+    label.style.top = `clamp(.8rem, ${item.box[1] * 100}%, calc(100% - .8rem))`;
+    return label;
+  }));
 }
 
 $('previous').addEventListener('click', () => { if (shownPage > 1) show(shownPage - 1); });
@@ -94,7 +102,7 @@ function entry(item, title, ...content) {
 
 function count() {
   const { title, lang } = edits;
-  return ['images', 'links', 'headings', 'lists', 'tables'].reduce((sum, kind) => sum + Object.keys(edits[kind]).length, 0)
+  return ['images', 'links', 'headings', 'lists', 'tables'].reduce((sum, kind) => sum + Object.keys(edits[kind]).length, 0) + new Set(edits.moves.map(([what]) => what)).size
     + loosePages.flatMap((page) => page.pieces).filter((piece) => piece.as).length + (title !== undefined) + (lang !== undefined) + (edits.outline ? 1 : 0);
 }
 
@@ -166,12 +174,13 @@ function imagesPanel(wanted) {
 }
 
 const levelOf = (block) => edits.headings[block.id] ?? block.level;
+const wasMoved = (item) => edits.moves.some(([what]) => what === item);
 const isHeading = (block) => levelOf(block).startsWith('H');
 
 // The choice of what a text is; the same on every panel that has it.
 function levelChoice(block, onChange) {
   const level = el('select', { id: newId() });
-  level.append(...(block.level === 'H' ? [['H', 'Heading without level']] : /^(P|H\d)$/.test(block.level) ? [] : [[block.level, 'Text without a type']]).concat(ROLES.filter(([value]) => value !== 'Figure' && (value !== 'Artifact' || block.canHide)), block.joinTo === null ? [] : [['join', 'Part of the text before it']])
+  level.append(...(block.level === 'H' ? [['H', 'Heading without level']] : /^(P|H\d)$/.test(block.level) ? [] : [[block.level, 'Text without a type']]).concat(ROLES.filter(([value]) => value !== 'Figure' && (value !== 'Artifact' || block.canHide)), block.joinTo === null || (levelOf(block) !== `join:${block.joinTo}` && (wasMoved(block.id) || wasMoved(block.joinTo))) ? [] : [['join', 'Part of the text before it']])
     .map(([value, textContent]) => el('option', { value, textContent })));
   level.value = levelOf(block).startsWith('join') ? 'join' : levelOf(block);
   level.setAttribute('aria-label', `What is “${block.text.slice(0, 80)}”?`);
@@ -299,20 +308,129 @@ function listsPanel() {
   ];
 }
 
-const noHeaders = (table) => !table.headerRow && !table.headerColumn;
+const HEADERS = { '': 'Ordinary cell', Column: 'Column header', Row: 'Row header', Both: 'Header of both', '?': 'Header, unclear of what' };
+const headerOf = (table, r, c) => edits.tables[table.id]?.cells?.[`${r},${c}`] ?? table.cells[r][c].header;
+
+// Whether nothing tells which cells are headers, or some header doesn't say what it belongs to.
+function headersMissing(table) {
+  const edit = edits.tables[table.id];
+  if (!edit?.cells) return !edit && (!table.headers || table.unclear);
+  const all = table.cells.flatMap((row, r) => row.map((cell, c) => headerOf(table, r, c)));
+  return !all.some((header) => header && header !== '?') || all.includes('?');
+}
+
+// The whole table, to choose what single cells are: first select cells, then say what they are.
+function cellChoice(table) {
+  const selected = new Set();
+  const buttons = new Map();
+  // Merged cells push the ones after them aside, so work out in which column each cell really is.
+  const places = [], taken = new Set();
+  table.cells.forEach((row, r) => {
+    let column = 0;
+    row.forEach((cell, c) => {
+      while (taken.has(`${r},${column}`)) column++;
+      for (let y = 0; y < Math.min(cell.rowSpan, table.cells.length - r); y++) for (let x = 0; x < Math.min(cell.colSpan, 100); x++) taken.add(`${r + y},${column + x}`);
+      places.push({ key: `${r},${c}`, r, c, cell, column });
+      column += cell.colSpan;
+    });
+  });
+  const width = Math.min(Math.max(...places.map(({ column, cell }) => column + cell.colSpan)), 100);
+  const refresh = () => {
+    for (const { key, r, c, cell, column } of places) {
+      const button = buttons.get(key), header = headerOf(table, r, c);
+      button.setAttribute('aria-pressed', String(selected.has(key)));
+      button.dataset.header = header;
+      button.replaceChildren(cell.text || '(empty)', header ? el('small', { textContent: HEADERS[header] }) : '');
+      button.setAttribute('aria-label', `${cell.text || 'Empty'}. ${HEADERS[header]}. Row ${r + 1}, column ${column + 1}`);
+    }
+    const boxes = places.filter(({ key, cell }) => selected.has(key) && cell.box);
+    const page = boxes[0]?.cell.page ?? table.page;
+    show(page, boxes.length ? boxes.filter(({ cell }) => cell.page === page).map(({ cell }) => cell.box) : [table.box]);
+    status.textContent = selected.size ? `${plural(selected.size, 'cell', 'cells')} selected` : 'No cells selected';
+  };
+  const toggle = (keys) => {
+    const on = keys.some((key) => !selected.has(key));
+    for (const key of keys) selected[on ? 'add' : 'delete'](key);
+    refresh();
+  };
+  const line = (label, wanted) => {
+    const button = el('button', { type: 'button', className: 'line', textContent: label });
+    button.setAttribute('aria-label', `Select ${label.toLowerCase()}`);
+    button.addEventListener('click', () => toggle(places.filter(wanted).map(({ key }) => key)));
+    return button;
+  };
+  const status = el('span', { className: 'muted' });
+  status.setAttribute('role', 'status');
+  const grid = el('table', { className: 'cells' },
+    el('thead', {}, el('tr', {}, el('td'), ...Array.from({ length: width }, (_, x) =>
+      el('td', {}, line(`Column ${x + 1}`, ({ column, cell }) => column === x || (column < x && column + cell.colSpan > x)))))),
+    el('tbody', {}, ...table.cells.map((row, r) => el('tr', {}, el('td', {}, line(`Row ${r + 1}`, (place) => place.r === r)),
+      ...row.map((cell, c) => {
+        const button = el('button', { type: 'button' });
+        buttons.set(`${r},${c}`, button);
+        button.addEventListener('click', () => toggle([`${r},${c}`]));
+        return el('td', { colSpan: Math.min(cell.colSpan, 100), rowSpan: cell.rowSpan }, button);
+      })))));
+  const apply = el('div', { className: 'choice' }, 'Selected cells are:', ...['Column', 'Row', 'Both', ''].map((header) => {
+    const button = el('button', { type: 'button', className: 'quiet', textContent: HEADERS[header] });
+    button.addEventListener('click', () => {
+      if (!selected.size) { status.textContent = 'Select cells first'; return; }
+      const cells = { ...edits.tables[table.id]?.cells };
+      for (const key of selected) {
+        const [r, c] = key.split(',').map(Number);
+        if (table.cells[r][c].header === header) delete cells[key];
+        else cells[key] = header;
+      }
+      const number = selected.size;
+      selected.clear();
+      set('tables', table.id, Object.keys(cells).length ? { cells } : undefined);
+      refresh();
+      status.textContent = `${plural(number, 'cell is', 'cells are')} now: ${HEADERS[header].toLowerCase()}`;
+    });
+    return button;
+  }), status);
+  const node = el('div', {}, paragraph('muted', 'Select cells, or a whole row or column, and then say what they are.'), apply, el('div', { className: 'table-wrap' }, grid));
+  // The preview shows the selected cells here, instead of the whole table.
+  node.addEventListener('focusin', (event) => event.stopPropagation());
+  refresh();
+  return node;
+}
+
+// The quick choices, written out per cell.
+function asCells(table, mode) {
+  const cells = {};
+  table.cells.forEach((row, r) => row.forEach(({ header }, c) => {
+    const top = r === 0 && mode !== 'column', side = c === 0 && mode !== 'row';
+    const wanted = top && side ? 'Both' : top ? 'Column' : side ? 'Row' : header === '?' ? (c ? 'Column' : 'Row') : header;
+    if (wanted !== header) cells[`${r},${c}`] = wanted;
+  }));
+  return Object.keys(cells).length ? { cells } : undefined;
+}
+
+const perCell = new Set(); // tables of which the cells are shown
 
 function tablesPanel() {
   return [
-    paragraph('', 'Say which cells are headers, so that a screen reader can read them along with the other cells. The first rows are shown.'),
+    paragraph('', 'Say which cells are headers, so that a screen reader can read them along with the other cells. For tables with several header rows or merged cells, choose per cell.'),
     el('ul', { className: 'entries' }, ...items.tables.map((table, i) => {
-      const now = table.headerRow ? (table.headerColumn ? 'first row and column' : 'first row') : table.headerColumn ? 'first column' : 'none';
+      const now = table.headerRow ? (table.headerColumn ? 'first row and column' : 'first row') : table.headerColumn ? 'first column' : table.headers ? plural(table.headers, 'cell', 'cells') : 'none';
       const choice = el('select', { id: newId() }, el('option', { value: '', textContent: `Leave as it is (${now})` }),
-        ...[['row', 'First row'], ['column', 'First column'], ['both', 'First row and first column']].map(([value, textContent]) => el('option', { value, textContent })));
-      choice.value = edits.tables[table.id] ?? '';
-      choice.addEventListener('change', () => set('tables', table.id, choice.value || undefined));
+        ...[['row', 'First row'], ['column', 'First column'], ['both', 'First row and first column'], ...(table.cells ? [['cells', 'Choose per cell']] : [])].map(([value, textContent]) => el('option', { value, textContent })));
+      const preview = el('div');
+      const draw = () => {
+        choice.value = perCell.has(table.id) ? 'cells' : edits.tables[table.id] ?? '';
+        preview.replaceChildren(perCell.has(table.id) ? cellChoice(table)
+          : el('div', { className: 'table-wrap' }, el('table', {}, el('tbody', {}, ...table.preview.map((row) => el('tr', {}, ...row.map((textContent) => el('td', { textContent }))))))));
+      };
+      choice.addEventListener('change', () => {
+        const before = edits.tables[table.id];
+        perCell[choice.value === 'cells' ? 'add' : 'delete'](table.id);
+        set('tables', table.id, choice.value === 'cells' ? before && asCells(table, before) : choice.value || undefined);
+        draw();
+      });
+      draw();
       const row = entry(table, `Table ${i + 1}: ${plural(table.rows, 'row', 'rows')}, ${plural(table.columns, 'column', 'columns')}`,
-        el('div', { className: 'table-wrap' }, el('table', {}, el('tbody', {}, ...table.preview.map((row) => el('tr', {}, ...row.map((textContent) => el('td', { textContent }))))))),
-        el('label', { htmlFor: choice.id, textContent: 'Header cells' }), choice);
+        el('div', { className: 'choice' }, el('label', { htmlFor: choice.id, textContent: 'Header cells' }), choice), preview);
       row.dataset.id = table.id;
       return row;
     }), items.tables.length ? null : el('li', { textContent: 'This PDF has no tagged tables.' })),
@@ -324,6 +442,37 @@ function tablesPanel() {
 const KIND_NAMES = { H: 'Heading', P: 'Paragraph', L: 'List', LI: 'List item', Figure: 'Image', Formula: 'Formula', Table: 'Table', TOC: 'Table of contents', Title: 'Title', Caption: 'Caption', Link: 'Link' };
 const OWN_PANEL = { Figure: 'Images', Formula: 'Images', Table: 'Tables', L: 'Lists' };
 
+// The text that an item was joined to, or the item itself.
+function joinRoot(item) {
+  const [, first] = /^join:(\d+)$/.exec(edits.headings[item] ?? '') ?? [];
+  return first === undefined ? item : joinRoot(Number(first));
+}
+const belongsTo = (item, other) => [item.id, ...item.inside].some((part) => joinRoot(part) === other.id);
+
+// The items on the same page that this one can change places with, itself included.
+const neighbours = (item) => (item.group === null ? [] : items.tagged.filter((other) =>
+  other.group === item.group && other.page === item.page && joinRoot(other.id) === other.id));
+
+// Moves an item with everything inside it to the place of another, and keeps the headings in the same order.
+function moveItem(item, to) {
+  const list = neighbours(item);
+  const side = to < list.indexOf(item) ? 'before' : 'after';
+  const target = list[to];
+  const moving = items.tagged.filter((other) => belongsTo(other, item));
+  const rest = items.tagged.filter((other) => !moving.includes(other));
+  rest.splice(side === 'before' ? rest.indexOf(target) : rest.findLastIndex((other) => belongsTo(other, target)) + 1, 0, ...moving);
+  items.tagged = rest;
+  // Moving the same item again replaces its last move.
+  if (edits.moves.at(-1)?.[0] === item.id) edits.moves.pop();
+  edits.moves.push([item.id, side, target.id]);
+  const order = new Map(rest.map((other, i) => [other.id, i]));
+  let last = -1;
+  const keys = new Map(items.blocks.map((block) => [block, last = order.get(block.id) ?? last]));
+  items.blocks.sort((a, b) => keys.get(a) - keys.get(b));
+  if (scan.repair.outlineMade && moving.some((other) => items.blocks.some((block) => block.id === other.id && isHeading(block)))) edits.outline = true;
+  changed();
+}
+
 const lacksType = (block) => !/^(P|H\d?)$/.test(block.level) && !edits.headings[block.id];
 
 // Proposes paragraphs and list items for text without a type. Pieces on the same line, or close below each other, belong together.
@@ -332,7 +481,7 @@ function proposeTypes() {
   let last;
   for (const block of items.blocks.filter(lacksType)) {
     const [above, below] = [last?.box, block.box];
-    const close = last && block.joinTo === last.id && block.page === last.page && !block.bullet && above && below
+    const close = last && !wasMoved(block.id) && !wasMoved(last.id) && block.joinTo === last.id && block.page === last.page && !block.bullet && above && below
       && below[1] - (above[1] + above[3]) < 1.1 * Math.min(above[3], below[3]) && below[1] + below[3] > above[1];
     if (close) edits.headings[block.id] = `join:${last.id}`;
     else starts.push(block);
@@ -352,7 +501,40 @@ function taggedPanel() {
   const list = el('ol', { className: 'entries tagged' });
   const here = () => items.tagged.filter((item) => item.page === shownPage);
 
-  const draw = () => {
+  const spoken = (item) => (item.text || item.alt ? `“${short(item.text || item.alt)}”` : (KIND_NAMES[item.kind] ?? 'other content').toLowerCase());
+
+  // Buttons and a number to change the place in the reading order.
+  function placeChoice(item, focus) {
+    if (joinRoot(item.id) !== item.id) return paragraph('muted', 'Moves along with the text before it.');
+    const all = neighbours(item), at = all.indexOf(item);
+    if (all.length < 2) return null;
+    const move = (to, on) => {
+      moveItem(item, to);
+      draw({ item, on });
+      const now = neighbours(item), place = now.indexOf(item);
+      $('message').textContent = place ? `Now number ${place + 1}, read after ${spoken(now[place - 1])}.` : `Now read first ${item.kind === 'LI' ? 'in this list' : 'on this page'}.`;
+    };
+    const button = (on, textContent, to) => {
+      const node = el('button', { type: 'button', className: 'quiet', textContent });
+      node.setAttribute('aria-label', `${textContent}: ${spoken(item)}`);
+      const off = to < 0 || to >= all.length;
+      node.setAttribute('aria-disabled', String(off));
+      node.addEventListener('click', () => { if (!off) move(to, on); });
+      if (focus?.item === item && focus.on === on) focus.node = node;
+      return node;
+    };
+    const number = el('input', { type: 'number', id: newId(), min: 1, max: all.length, value: at + 1 });
+    if (focus?.item === item && focus.on === 'number') focus.node = number;
+    number.addEventListener('change', () => {
+      const to = Math.min(Math.max(Math.round(Number(number.value)) || at + 1, 1), all.length) - 1;
+      if (to === at) number.value = at + 1;
+      else move(to, 'number');
+    });
+    return el('div', { className: 'choice' }, el('label', { htmlFor: number.id, textContent: item.kind === 'LI' ? 'Place in this list' : 'Read as number' }), number,
+      button('up', 'Earlier', at - 1), button('down', 'Later', at + 1));
+  }
+
+  const draw = (focus) => {
     pages.replaceChildren(...(numbers.includes(shownPage) ? [] : [el('option', { value: '', textContent: `Page ${shownPage} (no tagged content)` })]),
       ...numbers.map((value) => el('option', { value, textContent: `Page ${value}` })));
     pages.value = numbers.includes(shownPage) ? shownPage : '';
@@ -361,7 +543,8 @@ function taggedPanel() {
       const name = KIND_NAMES[item.kind] ?? (/^H\d$/.test(item.kind) ? `Heading ${item.kind[1]}` : item.text ? 'Text without a type' : 'Other content');
       const text = item.alt || item.text || (item.kind === 'Figure' ? 'No description' : /^(H\d?|P|LI)$/.test(item.kind) ? '(no text)' : '');
       const row = entry(item, text ? `${name}: ${text}` : name,
-        block ? levelChoice(block) : null);
+        block ? levelChoice(block, () => draw({ item, on: 'level' })) : null, placeChoice(item, focus));
+      if (focus?.item === item && focus.on === 'level') focus.node = row.querySelector('select');
       row.querySelector('strong').replaceChildren(el('span', { className: 'kind', textContent: name }), text);
       if (OWN_PANEL[item.kind]) {
         const open = el('button', { type: 'button', className: 'quiet', textContent: `Correct under ${OWN_PANEL[item.kind]}` });
@@ -372,6 +555,11 @@ function taggedPanel() {
       return row;
     }));
     if (!list.children.length) list.append(el('li', { textContent: 'This page has no tagged content.' }));
+    focus?.node?.focus(); // also shows its new number on the page
+  };
+  numbering = () => {
+    const first = here().find((item) => item.group === 'top');
+    return first ? neighbours(first) : [];
   };
   const showAll = () => show(shownPage, here().map((item) => item.box), true);
   pages.addEventListener('change', () => { if (pages.value) { show(Number(pages.value)); showAll(); } });
@@ -385,15 +573,15 @@ function taggedPanel() {
     $('message').textContent = `${plural(made, 'paragraph or list item', 'paragraphs and list items')} proposed. Check them on every page before saving.`;
   });
   const proposal = el('div', { className: 'choice', hidden: !items.blocks.some(lacksType) }, propose);
-  onPage = draw;
+  onPage = () => draw();
   draw();
   showAll();
   return [
-    paragraph('', 'This is what a screen reader reads, in this order. Check on the page that the order is logical and that everything is what it says it is. The number above counts text whose tag doesn’t say whether it is a paragraph, a heading or something else.'),
+    paragraph('', 'This is what a screen reader reads, in this order. Check on the page that the order is logical and that everything is what it says it is. The numbers on the page show the order. The number in the button above counts text whose tag doesn’t say whether it is a paragraph, a heading or something else.'),
     el('div', { className: 'choice' }, el('label', { htmlFor: pages.id, textContent: 'Show' }), pages),
     proposal,
     list,
-    paragraph('muted', 'List items that follow each other become one list. The order of tagged content can’t be changed here.'),
+    paragraph('muted', 'List items that follow each other become one list. Changing the order doesn’t change how the page looks.'),
   ];
 }
 
@@ -604,7 +792,7 @@ const tabs = [
   ['Images', imagesPanel, () => items.images.filter(lacksText).length],
   ['Headings', headingsPanel, () => skipped().size],
   ['Lists', listsPanel, () => openSuggestions().length],
-  ['Tables', tablesPanel, () => items.tables.filter((table) => noHeaders(table) && !edits.tables[table.id]).length],
+  ['Tables', tablesPanel, () => items.tables.filter((table) => headersMissing(table)).length],
   ['Links', linksPanel, () => items.links.filter((link) => weakLink(link) && !edits.links[link.id]).length],
   ['Tagged content', taggedPanel, () => items.blocks.filter(lacksType).length],
   ['Untagged content', untaggedPanel, () => loosePages.flatMap((page) => page.pieces).filter((piece) => !piece.as).length],
@@ -615,7 +803,8 @@ const tabs = [
 // `wanted` is the id of the item to go to.
 function openTab(tab, wanted) {
   for (const { button } of tabs) button.setAttribute('aria-pressed', String(button === tab.button));
-  onPage = undefined;
+  onPage = numbering = undefined;
+  $('numbers').replaceChildren();
   $('panel').replaceChildren(el('h2', { textContent: tab.label }), ...tab.draw(wanted));
   const row = wanted !== undefined && $('panel').querySelector(`[data-id="${wanted}"]`);
   if (row) {

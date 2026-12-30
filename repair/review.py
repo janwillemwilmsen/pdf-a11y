@@ -280,6 +280,19 @@ def is_header(cell):
     return cell.kind == 'TH' and '/Scope' in (table_attributes(cell.node) or {})
 
 
+def span(cell, name):
+    try:
+        return max(int((table_attributes(cell.node) or {}).get(name, 1)), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def cell_details(cell, place):
+    where, text = place(cell)
+    scope = str(table_attributes(cell.node).Scope)[1:] if is_header(cell) else '?' if cell.kind == 'TH' else ''
+    return {**where, 'text': text[:80], 'header': scope, 'colSpan': span(cell, '/ColSpan'), 'rowSpan': span(cell, '/RowSpan')}
+
+
 def link_annotations(pdf):
     for number, page in enumerate(pdf.pages):
         annots = page.get('/Annots')
@@ -547,9 +560,21 @@ def untagged(layout, kinds, elements):
     return found
 
 
+def move_group(element):
+    """Tags with the same group can change places: list items in one list, or everything that isn't inside something else."""
+    parent = element.parent
+    if not element.node.is_indirect or (parent and not parent.node.is_indirect):
+        return None
+    if element.kind == 'LI' and parent and parent.kind == 'L':
+        return id(parent)
+    if element.kind in CONTAINERS and any(child.kind in BLOCKS for child in element.children):
+        return None
+    return 'top' if all(up.kind in CONTAINERS for up in ancestors(element, None)) else None
+
+
 def tagged(elements, place):
     """All tagged content in reading order, in the pieces a person thinks in: a paragraph, a table, a list and its items."""
-    found, covered = [], {}
+    found, covered, inside, numbers = [], {}, {}, {id(element): i for i, element in enumerate(elements)}
     for i, element in enumerate(elements):
         above = covered.get(id(element.parent))  # None: not part of a piece yet; otherwise how many lists it is in
         picture = element.kind in ('Figure', 'Formula')
@@ -557,11 +582,15 @@ def tagged(elements, place):
         container = element.kind in CONTAINERS and above is None
         covered[id(element)] = None if container else (above or 0) + (element.kind == 'L')
         refs = element.content if container else own_refs(element) if element.kind == 'LI' else element.refs()
+        inside[id(element)] = inside.get(id(element.parent), [])
         if above is not None and not picture and not part or container and not refs:
             continue
         where, text = place(element, refs)
         if where['box'] or picture:
-            found.append({'id': i, **where, 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
+            group = move_group(element)
+            extra = {'group': numbers.get(group, group), 'inside': inside[id(element)]}
+            inside[id(element)] = [*inside[id(element)], i]
+            found.append({'id': i, **where, **extra, 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
                           'text': '' if element.kind == 'L' else text[:200], 'alt': description(element.node)[:200] if picture else ''})
     return found
 
@@ -616,6 +645,7 @@ def look_like_lists(elements, texts):
 
 def inspect(source):
     layout, kinds = stamp(source)
+    cells_left = 5000  # choosing per cell makes no sense beyond that, and it would make the answer huge
     with pikepdf.open(source) as pdf:
         elements = structure(pdf)
         images, blocks, tables, links, lists = [], [], [], [], []
@@ -643,8 +673,12 @@ def inspect(source):
                 if not rows:
                     continue
                 where, _ = place(element)
+                cells_left -= sum(map(len, rows))
+                cells = [[cell_details(cell, place) for cell in row] for row in rows] if cells_left >= 0 else None
                 tables.append({
                     'id': i, **where, 'rows': len(rows), 'columns': max(map(len, rows)),
+                    'cells': cells, 'headers': sum(is_header(cell) for row in rows for cell in row),
+                    'unclear': any(cell.kind == 'TH' and not is_header(cell) for row in rows for cell in row),
                     'preview': [[place(cell)[1][:60] for cell in row[:6]] for row in rows[:4]],
                     'headerRow': all(map(is_header, rows[0])), 'headerColumn': all(is_header(row[0]) for row in rows),
                 })
@@ -793,7 +827,40 @@ def undo_list(element):
                 become(part, 'Span' if simple else 'Div' if any(child.kind in BLOCKS for child in part.children) else 'P')
 
 
-def join_texts(elements, joined, edited):
+def rehome(pdf, element, parent):
+    """Gives a tag another parent. Its page may have come from the old one."""
+    element.parent = parent
+    element.node.P = parent.node if parent else pdf.Root.StructTreeRoot
+    if '/Pg' not in element.node and element.page is not None:
+        element.node.Pg = pdf.pages[element.page].obj
+
+
+def move_tags(pdf, elements, groups, moves, joined):
+    """Moves tags in the reading order, one after the other: [what, 'before' or 'after', which other tag]."""
+    left = []
+    for move in moves:
+        what, side, other = move if isinstance(move, list) and len(move) == 3 else (None, None, None)
+        if (type(what) is not int or type(other) is not int or not (0 <= what < len(elements) and 0 <= other < len(elements)) or what == other
+                or side not in ('before', 'after') or groups[what] is None or groups[what] != groups[other] or what in joined or other in joined):
+            raise RepairError('One of the items can’t be moved there. Reload the page and try again.')
+        element, target = elements[what], elements[other]
+        for up, change in ((element.parent, 'out'), (target.parent, 'in')):
+            above = up.node if up else pdf.Root.StructTreeRoot
+            items = [kid for kid in kids(above) if not same(kid, element.node)]
+            if change == 'in':
+                items.insert(next(i for i, kid in enumerate(items) if same(kid, target.node)) + (side == 'after'), element.node)
+            replace_kids(above, items)
+        left.append(element.parent)
+        rehome(pdf, element, target.parent)
+    # Tags that only grouped what was moved away have no use anymore.
+    for group in left:
+        while group and group.parent and not kids(group.node):
+            above = group.parent.node
+            replace_kids(above, [kid for kid in kids(above) if not same(kid, group.node)])
+            group = group.parent
+
+
+def join_texts(pdf, elements, joined, edited):
     """Moves each text into the one before it. `joined` leads from an element's number to that of the text before it."""
     for n in sorted(joined):
         first = joined[n]
@@ -809,7 +876,7 @@ def join_texts(elements, joined, edited):
         replace_kids(above, [kid for kid in kids(above) if not any(same(kid, e.node) for e in moving)])
         for e in moving:
             retag(e.node, 'Span')
-            e.node.P = target.node
+            rehome(pdf, e, target)
         replace_kids(target.node, [*kids(target.node), *(e.node for e in moving)])
 
 
@@ -869,7 +936,8 @@ def insert_tags(pdf, elements, tags, number, slot, nodes):
         before = [p for p in tags if p is not None and p < number]
         later = [p for p in tags if p is not None and p > number]
         beside, after = (tags[max(before)][-1], True) if before else (tags[min(later)][0], False) if later else (None, True)
-    while beside and beside.parent and not beside.parent.node.is_indirect:
+    # A text that was joined to another is now inside it.
+    while beside and beside.parent and (not beside.parent.node.is_indirect or beside.parent.kind not in CONTAINERS):
         beside = beside.parent
     if beside:
         parent = beside.parent.node if beside.parent else pdf.Root.StructTreeRoot
@@ -896,10 +964,9 @@ def read_choices(chosen, pages):
     return choices
 
 
-def tag_untagged(pdf, source, elements, choices, hide):
+def tag_untagged(pdf, source, elements, tags, choices, hide):
     """Tags untagged content or marks it as decoration. Returns how many pieces were tagged and on how many pages content was marked."""
     layout, kinds = stamp(source, set(choices)) if choices else (None, {})
-    tags = anchors_per_page(elements)
     tagged = decorated = 0
     if any(kind != 'Artifact' for page in choices.values() for kind, *_ in page) and not elements:
         root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
@@ -1004,6 +1071,22 @@ def set_scope(cell, scope):
     attributes.Scope = Name('/' + scope)
 
 
+def set_cells(rows, cells):
+    """Makes single cells a header or an ordinary cell. The keys are row,column."""
+    for key, scope in cells.items():
+        r, c = map(int, key.split(',')) if re.fullmatch(r'\d+,\d+', key) else (-1, -1)
+        if not (0 <= r < len(rows) and 0 <= c < len(rows[r])) or scope not in ('Column', 'Row', 'Both', ''):
+            raise RepairError('Unknown choice for table headers.')
+        cell = rows[r][c]
+        if scope:
+            set_scope(cell, scope)
+        else:
+            retag(cell.node, 'TD')
+            attributes = table_attributes(cell.node)
+            if attributes is not None and '/Scope' in attributes:
+                del attributes['/Scope']
+
+
 def plural(n, one, many):
     return f'{n} {one if n == 1 else many}'
 
@@ -1012,6 +1095,8 @@ def apply(pdf, source, edits):
     """Applies the corrections. Returns what changed and the pages whose content was rewritten."""
     elements = structure(pdf)
     changes = []
+    # What the person saw, so before anything changes.
+    tags, groups = anchors_per_page(elements), [move_group(element) for element in elements]
 
     def pick(key, *wanted):
         element = elements[int(key)] if str(key).isdigit() and int(key) < len(elements) else None
@@ -1067,6 +1152,9 @@ def apply(pdf, source, edits):
         undo_list(pick(key, 'L'))
     for key, mode in edits.get('tables', {}).items():
         rows = [row for row in table_rows(pick(key, 'Table')) if row]
+        if isinstance(mode, dict) and isinstance(mode.get('cells'), dict):
+            set_cells(rows, mode['cells'])
+            continue
         if mode not in ('row', 'column', 'both') or not rows:
             raise RepairError('Unknown choice for table headers.')
         for r, row in enumerate(rows):
@@ -1078,8 +1166,10 @@ def apply(pdf, source, edits):
                     set_scope(cell, 'Row' if c == 0 else 'Column')
 
     choices = read_choices(edits.get('untagged', []), len(pdf.pages))
-    tagged, decorated = tag_untagged(pdf, source, elements, choices, hide)
-    join_texts(elements, joined, {int(key): level for key, level in edits.get('headings', {}).items()})
+    join_texts(pdf, elements, joined, {int(key): level for key, level in edits.get('headings', {}).items()})
+    moves = edits.get('moves', [])
+    move_tags(pdf, elements, groups, moves, joined)
+    tagged, decorated = tag_untagged(pdf, source, elements, tags, choices, hide)
     make_lists(pdf, elements, listed)
     for element in hidden + dropped:
         for page, mcid in element.refs():
@@ -1093,7 +1183,8 @@ def apply(pdf, source, edits):
         (renamed, 'link description was changed', 'link descriptions were changed'),
         (len(edits.get('headings', {})), 'heading or paragraph was changed', 'headings or paragraphs were changed'),
         (len(edits.get('lists', {})), 'list was turned into paragraphs', 'lists were turned into paragraphs'),
-        (len(edits.get('tables', {})), 'table was given header cells', 'tables were given header cells'),
+        (len(edits.get('tables', {})), 'table had its header cells corrected', 'tables had their header cells corrected'),
+        (len({move[0] for move in moves}), 'item was moved in the reading order', 'items were moved in the reading order'),
         (tagged, 'piece of untagged content was tagged', 'pieces of untagged content were tagged'),
         (decorated, 'page had untagged content marked as decoration', 'pages had untagged content marked as decoration'),
     ):

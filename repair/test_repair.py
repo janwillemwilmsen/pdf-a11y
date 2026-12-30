@@ -235,6 +235,70 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual((block['level'], block['text']), ('NonStruct', 'Some text'))
         self.assertEqual(self.edit(headings={str(block['id']): 'P'})[1]['blocks'][1]['level'], 'P')
 
+    def order(self, seen):
+        return [t['text'] or t['kind'] for t in seen['tagged'] if t['group'] == 'top']
+
+    def test_reading_order_can_be_changed(self):
+        ids = {t['text'] or t['kind']: t['id'] for t in self.seen['tagged']}
+        self.assertEqual(self.order(self.seen), ['Title here', 'Some text', 'Figure', 'Name Age Ann 41', 'L'])
+        result, after = self.edit(moves=[[ids['L'], 'before', ids['Some text']], [ids['Title here'], 'after', ids['Figure']]],
+                                  untagged=[{'page': 1, 'parts': [1], 'as': 'P', 'slot': 1}])
+        # Newly tagged content stays after the item it was put after, wherever that went.
+        self.assertEqual(self.order(after), ['L', 'Some text', 'Figure', 'Title here', 'loose', 'Name Age Ann 41'])
+        self.assertTrue(result['sameLook'])
+        self.assertIn('2 items were moved in the reading order', result['changes'])
+        for wrong in ([ids['L'], 'before', ids['Item one']], [ids['L'], 'on', ids['Figure']], [ids['L'], 'after', ids['L']], [999, 'after', 1], ['1', 'after', 2], 'x'):
+            with self.assertRaises(repair.RepairError):
+                self.edit(moves=[wrong])
+
+    def test_moving_between_sections_and_in_lists(self):
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            top = review.structure(pdf)[0].node
+            section = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Sect, P=top, Pg=pdf.pages[0].obj, K=Array(list(top.K)[:2])))
+            for node in section.K:
+                node.P = section
+                del node['/Pg']  # comes from the section
+            item = list(top.K)[4].K[0]
+            body = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.LI, P=item.P, Pg=pdf.pages[0].obj, K=Array([])))
+            item.P.K = Array([item, body])
+            top.K = Array([section, *list(top.K)[2:]])
+            pdf.save(self.source)
+        seen = review.inspect(self.source)
+        ids = {t['text'] or t['kind']: t['id'] for t in seen['tagged']}
+        _, after = self.edit(moves=[[ids['Title here'], 'after', ids['Name Age Ann 41']]])
+        self.assertEqual(self.order(after), ['Some text', 'Figure', 'Name Age Ann 41', 'Title here', 'L'])
+        self.edit(moves=[[ids[text], 'after', ids['Name Age Ann 41']] for text in ('Title here', 'Some text')])
+        with pikepdf.open(self.target) as pdf:
+            self.assertNotIn('Sect', [e.kind for e in review.structure(pdf)])  # nothing left in it
+        with pikepdf.open(self.source) as pdf:
+            first, second = (i for i, e in enumerate(review.structure(pdf)) if e.kind == 'LI')
+        self.edit(moves=[[second, 'before', first]])
+        with pikepdf.open(self.target) as pdf:
+            self.assertEqual([len(e.refs()) for e in review.structure(pdf) if e.kind == 'LI'], [0, 1])
+
+    def test_moves_go_together_with_joined_texts_and_lists(self):
+        self.loose_page('BT /F1 12 Tf 40 700 Td (a ) Tj 0 -40 Td (b) Tj 0 -40 Td (c) Tj 0 -40 Td (d) Tj ET')
+        self.edit(untagged=[{'page': 1, 'parts': [n], 'as': 'P'} for n in range(4)])
+        self.source.write_bytes(self.target.read_bytes())
+        _, after = self.edit(headings={'2': 'join:1', '4': 'LI', '1': 'LI'}, moves=[[4, 'before', 1]])
+        self.assertEqual(([l['items'] for l in after['lists']], self.order(after)), ([['d', 'a b']], ['L', 'c']))
+        with self.assertRaises(repair.RepairError):
+            self.edit(headings={'2': 'join:1'}, moves=[[2, 'after', 4]])
+
+    def test_header_cells_can_be_chosen_one_by_one(self):
+        table = self.seen['tables'][0]
+        self.assertEqual([[(c['text'], c['header']) for c in row] for row in table['cells']], [[('Name', ''), ('Age', '')], [('Ann', ''), ('41', '')]])
+        key = str(table['id'])
+        _, after = self.edit(tables={key: {'cells': {'0,1': 'Column', '1,0': 'Row', '0,0': 'Both'}}})
+        self.assertEqual([[c['header'] for c in row] for row in after['tables'][0]['cells']], [['Both', 'Column'], ['Row', '']])
+        self.assertEqual((after['tables'][0]['headers'], after['tables'][0]['unclear']), (3, False))
+        self.source.write_bytes(self.target.read_bytes())
+        _, after = self.edit(tables={key: {'cells': {'0,0': ''}}})
+        self.assertEqual(after['tables'][0]['cells'][0][0]['header'], '')
+        for wrong in ({'5,0': 'Row'}, {'0,0': 'Side'}, {'x': 'Row'}):
+            with self.assertRaises(repair.RepairError):
+                self.edit(tables={key: {'cells': wrong}})
+
     def test_pieces_of_text_are_joined(self):
         self.loose_page('BT /F1 12 Tf 40 700 Td (One ) Tj 0 -40 Td (two ) Tj 0 -40 Td (  ) Tj 0 -40 Td (three) Tj 0 -40 Td (four) Tj ET')
         self.edit(untagged=[{'page': 1, 'parts': [n], 'as': 'P'} for n in (0, 1, 4, 2, 3)])

@@ -219,8 +219,8 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
     if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
     if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
-    const { images, links, headings, lists, tables, untagged, outline } = input;
-    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, headings, lists, tables, untagged, outline }, (pdf, report, result) => {
+    const { images, links, headings, lists, tables, moves, untagged, outline } = input;
+    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, headings, lists, tables, moves, untagged, outline }, (pdf, report, result) => {
       const { repair: before } = scan;
       const merged = {
         ...before,
