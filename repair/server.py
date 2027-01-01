@@ -19,7 +19,7 @@ TIMEOUT = 260  # below the web server's own limit
 WORK = pathlib.Path(tempfile.gettempdir()) / 'repair'
 # Repairs need a lot of memory; looking at a PDF shouldn't have to wait for them.
 heavy, slow, light = threading.Semaphore(1), threading.Semaphore(1), threading.Semaphore(2)
-SLOTS = {'/repair': heavy, '/edit': heavy, '/inspect': light, '/measure': slow, '/find': light, '/about': light, '/page': light}
+SLOTS = {'/repair': heavy, '/edit': heavy, '/inspect': light, '/measure': slow, '/find': light, '/locate': light, '/about': light, '/page': light}
 MAX_OPTIONS = 5 * 1024 * 1024
 
 

@@ -49,6 +49,7 @@ The server downloads the file and checks it like an upload. Only public addresse
 [Darkline](https://github.com/anomalyco/darkline) is a free PDF editor (MIT or Apache 2.0) that runs in the browser. Click a file in the explorer, or **Edit in Darkline** on its result page, to open the current version with the issues next to it. The badge in the **Result** column opens the scan result.
 
 - **Save** (Ctrl+S) sends the PDF back to the checker, which scans it and updates the issues. All saves of one visit make one new version; the version you started from stays.
+- **Show on page** in an opened issue scrolls Darkline to the place and puts a frame around it. The places are those of the last save. Issues about the whole file, such as a missing title, have no place.
 - Exports and copies under another name go to your own computer.
 - Editing can damage tags, which is why every save is scanned. veraPDF's result counts, not Darkline's own accessibility check, which is smaller.
 - PDFs stay on your server and in your browser: the page isn't allowed to contact other sites. Darkline's text recognition downloads its models from its makers, so that doesn't work here.

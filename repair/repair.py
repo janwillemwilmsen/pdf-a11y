@@ -6,6 +6,7 @@ Actions:
   inspect  lists what a person can correct
   measure  lists text with too little contrast, addresses in the text that aren't links, and pages without text
   find     looks for words; options are page and text
+  locate   tells where on the pages the issues are that veraPDF found; option is routes
   about    tells the PDF's version and which standards it claims to follow
   page     draws one page as a JPEG; options are its number (page) and new colours for texts (colours)
 
@@ -29,6 +30,7 @@ from pikepdf import Array, Dictionary, Name, String
 import colours
 import language
 import phrases
+import places
 import review
 from review import RepairError, plural, structure
 
@@ -286,6 +288,7 @@ ACTIONS = {
     'inspect': lambda source, target, options: inspect(source),
     'measure': lambda source, target, options: measure(source),
     'find': lambda source, target, options: phrases.find(source, options),
+    'locate': lambda source, target, options: places.locate(source, options['routes']),
     'about': lambda source, target, options: review.about(source),
     'page': page,
 }

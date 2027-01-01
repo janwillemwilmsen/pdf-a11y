@@ -524,6 +524,37 @@ class ReviewTest(unittest.TestCase):
             pdf.save(self.source, force_version='1.4')
         self.assertEqual(review.about(self.source), {'version': '1.7', 'tagged': False, 'claims': []})
 
+    def test_places_of_issues_are_found(self):
+        pdf, path = make(self.source)
+        page = pdf.pages[0]
+        page.obj.Contents = pdf.make_stream(
+            b'/P <</MCID 0>> BDC BT /F1 12 Tf 40 200 Td (Tagged) Tj ET EMC '
+            b'q 20 0 0 20 300 100 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q '
+            b'BT /F1 12 Tf 40 50 Td (Loose) Tj ET 500 250 60 30 re f '
+            b'/Artifact BMC /Span BMC 0 0 10 10 re f EMC 580 0 20 20 re f EMC')
+        cell = pdf.make_indirect(Dictionary(S=Name.TD, K=0, Pg=page.obj))
+        empty = pdf.make_indirect(Dictionary(S=Name.TD))
+        link = pdf.make_indirect(Dictionary(S=Name.Link, K=Dictionary(Type=Name.OBJR, Obj=page.obj.Annots[0])))
+        row = pdf.make_indirect(Dictionary(S=Name.TR, K=Array([cell, empty])))
+        pdf.Root.StructTreeRoot = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=Array([row, link])))
+        pdf.save(path)
+        with pikepdf.open(path) as saved:
+            row, link = saved.Root.StructTreeRoot.K
+            tag = lambda node: f'root/document[0]/StructTreeRoot[0](1 0 obj PDStructTreeRoot)/K[0]({node.objgen[0]} 0 obj SETD TD)'
+            routes = [tag(row.K[0]), tag(row.K[1]), tag(link), 'root', 'root/document[0]/pages[9](1 0 obj PDPage)']
+        stream = 'root/document[0]/pages[0](3 0 obj PDPage)/contentStream[0](4 0 obj PDSemanticContentStream)'
+        routes += ['root/document[0]/pages[0](3 0 obj PDPage)', 'root/document[0]/pages[0](3 0 obj PDPage)/annots[0](7 0 obj PDLinkAnnot)',
+                   f'{stream}/operators[4]/font[0](Helvetica)', f'{stream}/operators[16]/font[0](Helvetica)',
+                   *(f'{stream}/content[1]/contentItem[{n}]' for n in range(4)),
+                   f'{stream}/content[2]/contentItem[0]/contentItem[0]', f'{stream}/content[2]/contentItem[1]', f'{stream}/content[0]']
+        places = repair.places.locate(path, routes)['places']
+        left = [place and place['box'] and round(place['box'][0] * 600) for place in places]
+        near = lambda value, wanted: value is wanted if wanted is None else abs(value - wanted) <= 2
+        wanted = [40, 40, 38, None, None, None, 38, 40, 40, 300, 40, 500, None, 0, 580, 40]
+        self.assertTrue(all(map(near, left, wanted)), left)
+        self.assertEqual([place and place['page'] for place in places[:6]], [1, 1, 1, None, None, 1])
+        self.assertGreater(places[8]['box'][1], places[7]['box'][1])  # the loose text is lower than the tagged text
+
     def test_page_picture(self):
         review.render(self.source, self.target, 1)
         self.assertEqual(self.target.read_bytes()[:2], b'\xff\xd8')

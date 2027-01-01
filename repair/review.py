@@ -406,6 +406,7 @@ class Content:
 
 
 DECORATION = ContentStreamInstruction([Name.Artifact], Operator('BMC'))
+END = ContentStreamInstruction([], Operator('EMC'))
 
 
 def content_mark(number):

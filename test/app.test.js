@@ -461,6 +461,33 @@ test('Darkline is there for signed-in people, and its saves become one version p
   assert.equal(third.file.versions.length, 3);
 });
 
+test('the places of an issue are looked up in the PDF', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  const asked = [];
+  const repair = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const [head] = String(Buffer.concat(chunks)).split('\n');
+    asked.push([req.url, JSON.parse(head)]);
+    res.end(`${JSON.stringify(req.url === '/locate' ? { places: [{ page: 2, box: [0, 0, 1, 1] }] } : {})}\n`);
+  });
+  const verapdfUrl = await listen(upstream);
+  const app = createServer({ store: tempStore(), verapdfUrl, repairUrl: await listen(repair) });
+  const plain = createServer({ store: tempStore(), verapdfUrl });
+  t.after(() => { for (const s of [app, plain, upstream, repair]) { s.close(); s.closeAllConnections(); } });
+  for (const server of [app, plain]) {
+    const base = await listen(server);
+    const scan = await (await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-1', headers: { 'X-File-Name': 'a.pdf' } })).json();
+    const [issue] = scan.issues;
+    const { places } = await (await fetch(`${base}/api/scans/${scan.id}/places?issue=${issue.id}`)).json();
+    if (server === app) {
+      assert.deepEqual(places, [{ page: 2, box: [0, 0, 1, 1] }]);
+      assert.deepEqual(asked.at(-1), ['/locate', { routes: issue.locations.slice(0, 50).map((l) => l.context) }]);
+    } else assert.equal(places.length, Math.min(50, issue.locations.length));
+    assert.equal((await fetch(`${base}/api/scans/${scan.id}/places?issue=x`)).status, 404);
+  }
+});
+
 test('scans from before the explorer become files with versions', async () => {
   const store = tempStore();
   const { dir } = folders.at(-1);

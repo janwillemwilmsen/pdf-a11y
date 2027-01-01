@@ -239,6 +239,16 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     return next;
   }
 
+  // Where on the pages an issue is, in the order of its locations. Without the repair service only the page numbers are known.
+  async function placesOf(id, issueId) {
+    const scan = found(store.get(id));
+    const locations = scan.issues.find((issue) => issue.id === issueId)?.locations.slice(0, 50);
+    if (!locations) throw new HttpError(404, 'This issue isn’t in the result.');
+    if (!repairUrl) return { places: locations.map(({ page }) => page ? { page, box: null } : null) };
+    const { places } = await callRepair(repairUrl, 'locate', await storedPdf(id), { routes: locations.map(({ context }) => context) }, 60_000);
+    return { places };
+  }
+
   function repairedScan(id) {
     const scan = found(store.get(id));
     if (!scan.repair) throw new HttpError(409, 'Repair this PDF first.');
@@ -442,6 +452,8 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (itemId && asAdmin && req.method === 'DELETE') {
         return send(200, { deleted: kind === 'folders' ? store.files.removeFolder(itemId) : found(store.removeFile(itemId)) });
       }
+      const [, placedId] = /^\/api\/scans\/([0-9a-f-]{36})\/places$/.exec(url.pathname) ?? [];
+      if (placedId && req.method === 'GET') return send(200, await placesOf(placedId, url.searchParams.get('issue')));
       const [, editedId] = /^\/api\/files\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (editedId && req.method === 'PUT') return send(200, await saveEdited(editedId, url, req));
       if (req.method === 'GET' && url.pathname.startsWith('/darkline/') && await sendDarkline(url.pathname.slice('/darkline/'.length), req, res)) return;
