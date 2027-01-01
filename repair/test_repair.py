@@ -553,6 +553,7 @@ class ReviewTest(unittest.TestCase):
         wanted = [40, 40, 38, None, None, None, 38, 40, 40, 300, 40, 500, None, 0, 580, 40]
         self.assertTrue(all(map(near, left, wanted)), left)
         self.assertEqual([place and place['page'] for place in places[:6]], [1, 1, 1, None, None, 1])
+        self.assertEqual([place and place['tags'] for place in places[:4]], [[1, 0], [2, 0], [3], None])
         self.assertGreater(places[8]['box'][1], places[7]['box'][1])  # the loose text is lower than the tagged text
 
     def test_page_picture(self):

@@ -1,13 +1,13 @@
 // Lets a person correct a repaired PDF: the page on one side, what needs attention on the other.
 // All corrections are collected in `edits` and saved together as a new version.
 import { api, el, languageSelect, plural, runAction } from './shared.js';
+import { KIND_NAMES, LEVELS, ROLES, canTag, looseChoices, makePiece, nameOfKind, pieceTitle, readLoose, short } from './tagging.js';
 import { createWcagPanels } from './wcag.js';
 
 const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('id') ?? '';
 const edits = { images: {}, links: {}, newLinks: {}, headings: {}, lists: {}, tables: {}, moves: [], colours: {}, langs: {}, phrases: {} };
 const COUNTED = ['images', 'links', 'newLinks', 'headings', 'lists', 'tables', 'colours', 'langs', 'phrases'];
-const LEVELS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'];
 const KINDS = {
   shapes: 'lines, shapes and backgrounds',
   blank: 'spaces and invisible content',
@@ -15,9 +15,8 @@ const KINDS = {
   mixed: 'blocks with decoration inside',
   text: 'text',
 };
-const ROLES = [['Artifact', 'Decoration'], ['P', 'Paragraph'], ...LEVELS.map((level) => [level, `Heading ${level[1]}`]), ['LI', 'List item'], ['Figure', 'Image']];
 let scan, items, wcag, shownPage, counter = 0;
-let loosePages = []; // untagged content per page, see `readLoose`
+let loosePages = []; // untagged content per page, see tagging.js
 let numbering; // gives the items on the page that get a number in the preview, in reading order
 let onPage; // called when another page is shown
 let saved = false;
@@ -445,7 +444,6 @@ function tablesPanel() {
 
 // ---- Tagged content ----
 
-const KIND_NAMES = { H: 'Heading', P: 'Paragraph', L: 'List', LI: 'List item', Figure: 'Image', Formula: 'Formula', Table: 'Table', TOC: 'Table of contents', Title: 'Title', Caption: 'Caption', Link: 'Link' };
 const OWN_PANEL = { Figure: 'Images', Formula: 'Images', Table: 'Tables', L: 'Lists' };
 
 // The text that an item was joined to, or the item itself.
@@ -546,7 +544,7 @@ function taggedPanel() {
     pages.value = numbers.includes(shownPage) ? shownPage : '';
     list.replaceChildren(...here().map((item) => {
       const block = blocks.get(item.id);
-      const name = KIND_NAMES[item.kind] ?? (/^H\d$/.test(item.kind) ? `Heading ${item.kind[1]}` : item.text ? 'Text without a type' : 'Other content');
+      const name = nameOfKind(item);
       const text = item.alt || item.text || (item.kind === 'Figure' ? 'No description' : /^(H\d?|P|LI)$/.test(item.kind) ? '(no text)' : '');
       const row = entry(item, text ? `${name}: ${text}` : name,
         block ? levelChoice(block, () => draw({ item, on: 'level' })) : null, placeChoice(item, focus));
@@ -593,49 +591,10 @@ function taggedPanel() {
 
 // ---- Untagged content ----
 
-// Each page gets its pieces in `order`: the reading order, together with the existing tags (`anchor`) on that page.
-// A piece is one or more parts, the smallest things that can be chosen.
-function readLoose() {
-  return items.untagged.map(({ page, parts, groups, anchors }) => {
-    const pieces = groups.map(({ parts: ids, slot }) => ({ ...makePiece(page, ids.map((part) => ({ part, ...parts[part] }))), slot }));
-    const top = ({ boxes }) => Math.min(1, ...boxes.map((box) => box[1]));
-    pieces.sort((a, b) => top(a) - top(b));
-    const order = [...Array(anchors.length + 1).keys()].flatMap((slot) => [
-      ...(slot ? [{ anchor: anchors[slot - 1] }] : []), ...pieces.filter((piece) => piece.slot === slot)]);
-    return { page, order, get pieces() { return this.order.filter((item) => !item.anchor); } };
-  });
-}
-
-function makePiece(page, parts, as = '', alt = '') {
-  return { page, parts, as, alt, boxes: parts.map((part) => part.box).filter(Boolean),
-    kind: ['mixed', 'text', 'graphics', 'shapes', 'blank'].find((kind) => parts.some((part) => part.kind === kind)),
-    text: parts.map((part) => part.text).filter(Boolean).join(' ') };
-}
-
-function looseChoices() {
-  return loosePages.flatMap(({ page, order }) => {
-    let slot = 0;
-    return order.flatMap((item) => {
-      if (item.anchor) slot++;
-      return item.as ? [{ page, slot, as: item.as, alt: item.as === 'Figure' ? item.alt.trim() : '', parts: item.parts.map(({ part }) => part) }] : [];
-    });
-  });
-}
-
-const short = (text) => (text.length > 60 ? `${text.slice(0, 60)}…` : text);
-const canTag = ({ kind }) => kind !== 'blank' && kind !== 'mixed';
 const isTagged = (item) => item.anchor || (item.as && item.as !== 'Artifact');
 const TAG_NAMES = { Table: 'a table', L: 'a list', Figure: 'an image', TOC: 'the table of contents' };
 const nameOf = ({ anchor, text, kind }) => (anchor ? (anchor.text ? `“${short(anchor.text)}”` : TAG_NAMES[anchor.kind] ?? 'other content')
   : text ? `“${short(text)}”` : kind === 'shapes' ? 'the shapes' : 'the image');
-
-function pieceTitle({ kind, text, parts }) {
-  const count = parts.reduce((sum, part) => sum + part.count, 0);
-  if (kind === 'blank') return 'Only spaces or nothing visible';
-  if (kind === 'text') return `Text: “${text.length > 200 ? `${text.slice(0, 200)}…` : text}”`;
-  if (kind === 'shapes') return count === 1 ? 'Line, shape or background' : `${count} lines or shapes`;
-  return text ? `Block with text: “${short(text)}”` : 'Picture or block';
-}
 
 function untaggedPanel() {
   if (!loosePages.length) return [paragraph('', 'All content is tagged or marked as decoration.')];
@@ -840,7 +799,7 @@ $('save').addEventListener('click', () => runAction($('save'), $('message'), 'Sa
   const made = await api(`/api/scans/${id}/edits`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...rest, title, lang, newLinks: plain(newLinks), phrases: plain(phrases), colours: wcag.colours(), untagged: looseChoices() }),
+    body: JSON.stringify({ ...rest, title, lang, newLinks: plain(newLinks), phrases: plain(phrases), colours: wcag.colours(), untagged: looseChoices(loosePages) }),
   });
   saved = true;
   location.href = `/scan?id=${made.id}`;
@@ -850,7 +809,7 @@ try {
   $('back').href = `/scan?id=${encodeURIComponent(id)}`;
   const [found, { criteria }] = await Promise.all([api(`/api/scans/${encodeURIComponent(id)}/review`), api('/api/config')]);
   ({ scan, items } = found);
-  loosePages = readLoose();
+  loosePages = readLoose(items);
   wcag = createWcagPanels({
     id, edits, set, changed, entry, show, newId, paragraph, items, scan, criteria, facts, reload: loadPicture, currentPage: () => shownPage,
     openTab: (label) => {

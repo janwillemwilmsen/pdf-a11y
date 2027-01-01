@@ -362,6 +362,16 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.deepEqual(corrected.repair.lang, { value: 'nl', suggested: false, changed: true });
   assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A', 'C'], ['D', 'B'], original.id]);
 
+  // Corrections next to Darkline: those of one visit replace each other.
+  const session = randomUUID();
+  assert.equal((await post(details, { title: 'x', lang: 'nl', session: 'x' })).status, 400);
+  const visit = async (from) => (await post(`/api/scans/${from}/edits`, { title: 'Beter', lang: 'nl', session })).json();
+  const one = await visit(corrected.id);
+  const two = await visit(one.id);
+  const kept = two.file.versions.map((version) => version.id);
+  assert.deepEqual([kept.includes(one.id), kept.includes(corrected.id), two.file.current], [false, true, two.id]);
+  store.remove(two.id);
+
   const again = await (await post(`/api/scans/${corrected.id}/rescan?profile=ua2`)).json();
   assert.equal(again.profile, 'ua2');
   assert.deepEqual(again.checklist, checklist);

@@ -19,6 +19,8 @@ const STATIC = {
   '/files': ['files.html', 'text/html; charset=utf-8'],
   '/files.js': ['files.js', 'text/javascript; charset=utf-8'],
   '/edit': ['edit.html', 'text/html; charset=utf-8'],
+  '/tags.js': ['tags.js', 'text/javascript; charset=utf-8'],
+  '/tagging.js': ['tagging.js', 'text/javascript; charset=utf-8'],
   '/edit.js': ['edit.js', 'text/javascript; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
   '/scan': ['scan.html', 'text/html; charset=utf-8'],
@@ -211,20 +213,24 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     const session = url.searchParams.get('session') ?? '';
     const base = store.get(url.searchParams.get('base') ?? '');
     if (!base || base.file.id !== fileId) throw new HttpError(404, 'The version you’re editing was deleted. Save a copy to your computer instead.');
-    if (!/^[0-9a-f-]{36}$/.test(session)) throw new HttpError(400, 'Invalid session.');
+    if (!isSession(session)) throw new HttpError(400, 'Invalid session.');
     return limit(async () => {
       const { pdf } = await fromUpload(req);
       const report = await check(pdf, base.profile);
       const { repair, sourceUrl } = base;
-      const made = await store.add(base.name, pdf, {
+      return replaceInSession(base, session, store.add(base.name, pdf, {
         ...report, editSession: session, ...(sourceUrl && { sourceUrl }), ...(repair && { repair: await afterEditing(repair, pdf) }),
-      }, base.originalId, base.checklist, { fileId });
-      if (base.editSession === session) {
-        store.remove(base.id);
-        return store.get(made.id);
-      }
-      return made;
+      }, base.originalId, base.checklist, { fileId }));
     });
+  }
+
+  const isSession = (value) => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
+
+  async function replaceInSession(base, session, adding) {
+    const made = await adding;
+    if (!session || base.editSession !== session) return made;
+    store.remove(base.id);
+    return store.get(made.id);
   }
 
   // The title and language may have changed in the editor; the forms must not put the old ones back.
@@ -315,6 +321,9 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     const input = await readJson(req);
     const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
     if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
+    // Corrections made next to Darkline belong to a visit there, see `saveEdited`.
+    const session = input.session ?? null;
+    if (session !== null && !isSession(session)) throw new HttpError(400, 'Invalid session.');
     if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
     const { images, links, newLinks, headings, lists, tables, moves, untagged, outline, colours, langs, phrases } = input;
     return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, newLinks, headings, lists, tables, moves, untagged, outline, colours, langs, phrases }, (pdf, report, result) => {
@@ -329,7 +338,8 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
         title: { ...result.title, changed: scan.repair.title.changed || result.title.changed },
         lang: { ...result.lang, changed: scan.repair.lang.changed || result.lang.changed },
       };
-      return store.add(scan.name, pdf, { ...report, repair: merged }, scan.originalId, store.get(id)?.checklist, { fileId: scan.file.id });
+      return replaceInSession(scan, session, store.add(scan.name, pdf, { ...report, repair: merged, ...(session && { editSession: session }) },
+        scan.originalId, store.get(id)?.checklist, { fileId: scan.file.id }));
     });
   }
 

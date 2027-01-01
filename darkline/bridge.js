@@ -2,7 +2,8 @@
 // the checker and saves it there as a new version. Darkline itself isn't changed: it asks this bridge for
 // files, and saves through the browser's "save file" function, which is answered here for this file.
 const id = new URLSearchParams(location.search).get('file');
-const session = crypto.randomUUID(); // all saves from this page together make one version
+// All saves of one visit together make one version. The page around Darkline keeps the visit when it opens the file again.
+const session = new URLSearchParams(location.search).get('session') ?? crypto.randomUUID();
 const version = document.querySelector('meta[name="build-version"]')?.content ?? '';
 const launched = [];
 let listener = null, dirty = false, saving = 0, file = null, base = null;
@@ -24,6 +25,9 @@ async function open() {
     const pdf = await (await request(`/api/scans/${base}/pdf`)).arrayBuffer();
     launched.push([file.name, new Uint8Array(pdf)]);
     listener?.();
+    await until(() => pagesOnScreen().length, 15_000);
+    tell('ready');
+    setInterval(reportPage, 300);
   } catch (error) {
     tell('failed', { message: `This file couldn’t be opened. ${error.message}` });
   }
@@ -83,6 +87,9 @@ addEventListener('beforeunload', (event) => { if (dirty || saving) event.prevent
 // Showing a place on a page. Darkline draws on a canvas, but for screen readers it also keeps the visible pages
 // as elements, each with its position. Those tell how far to scroll, and the scrolling goes as with a mouse wheel.
 const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+async function until(find, ms) {
+  for (const end = performance.now() + ms; performance.now() < end; await wait(50)) if (find()) return;
+}
 const numberIn = (text) => Number(/\d+/.exec(text ?? '')?.[0]);
 const pagesOnScreen = () => [...document.querySelectorAll('[role="document"] section')]
   .map((node) => ({ page: numberIn(node.getAttribute('aria-label')), rect: node.getBoundingClientRect() })).filter(({ page }) => page);
@@ -106,60 +113,133 @@ async function scroll(distance) {
   }
 }
 
-const mark = Object.assign(document.createElement('div'), { hidden: true });
-mark.setAttribute('aria-hidden', 'true');
-mark.style.cssText = 'position:fixed;z-index:10;pointer-events:none;box-sizing:border-box;border:3px solid #d6006c;border-radius:4px;box-shadow:0 0 0 1px #fff;';
-let showing = 0;
+// What is drawn over Darkline's pages: a frame around one place, and names at tags. Each page has a sheet that
+// moves along with it while scrolling and zooming, so everything on it can be placed in percentages.
+const layer = document.createElement('div');
+layer.setAttribute('aria-hidden', 'true'); // everything here is also in the panel next to Darkline
+layer.style.cssText = 'position:fixed;z-index:10;overflow:hidden;pointer-events:none;';
+layer.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  document.querySelector('canvas').dispatchEvent(new WheelEvent('wheel', event));
+}, { passive: false });
+const sheets = new Map(); // 'mark' and 'names'
+const px = (node, values) => { for (const [key, value] of Object.entries(values)) node.style[key] = `${value}px`; };
 
-// The frame stays on its place while scrolling and zooming, until another place is chosen or the page is edited.
-function follow(turn, page, [x, y, width, height]) {
-  if (turn !== showing) return;
-  const rect = pageOnScreen(page)?.rect, view = viewport();
-  mark.hidden = !rect || !view;
-  if (!mark.hidden) {
-    const [w, h] = [Math.max(width * rect.width + 8, 28), Math.max(height * rect.height + 8, 28)];
-    const [left, top] = [rect.left + (x + width / 2) * rect.width - w / 2, rect.top + (y + height / 2) * rect.height - h / 2];
-    Object.assign(mark.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px`,
-      clipPath: `inset(${Math.max(view.top - top, -2)}px ${Math.max(left + w - view.right, -2)}px ${Math.max(top + h - view.bottom, -2)}px ${Math.max(view.left - left, -2)}px)` });
+function follow() {
+  if (!sheets.size) return layer.remove();
+  const view = viewport(), pages = pagesOnScreen();
+  if (view) px(layer, { left: view.left, top: view.top, width: view.width, height: view.height });
+  for (const { page, node } of sheets.values()) {
+    const rect = view && pages.find((shown) => shown.page === page)?.rect;
+    node.hidden = !rect;
+    if (rect) px(node, { left: rect.left - view.left, top: rect.top - view.top, width: rect.width, height: rect.height });
   }
-  requestAnimationFrame(() => follow(turn, page, [x, y, width, height]));
+  requestAnimationFrame(follow);
 }
 
-function hideMark() {
-  showing++;
-  mark.hidden = true;
+function setSheet(name, page, nodes) {
+  sheets.get(name)?.node.remove();
+  sheets.delete(name);
+  if (!nodes.length) return;
+  const node = document.createElement('div');
+  node.style.position = 'absolute';
+  node.append(...nodes);
+  layer.append(node);
+  sheets.set(name, { page, node });
+  if (!layer.isConnected) {
+    document.body.append(layer);
+    follow();
+  }
 }
 
+const percent = (value) => `${value * 100}%`;
+function frame([x, y, width, height], style) {
+  const node = document.createElement('div');
+  node.style.cssText = `position:absolute;box-sizing:border-box;border-radius:4px;${style}`;
+  Object.assign(node.style, { left: percent(x + width / 2), top: percent(y + height / 2), width: `calc(${percent(width)} + 8px)`, height: `calc(${percent(height)} + 8px)`, transform: 'translate(-50%, -50%)' });
+  return node;
+}
+const setMark = (page, box) => setSheet('mark', page, box ? [frame(box, 'min-width:28px;min-height:28px;border:3px solid #d6006c;box-shadow:0 0 0 1px #fff;')] : []);
+
+const COLOURS = { tagged: '#1f4fbf', loose: '#a3271f', changed: '#17663a' };
+function setNames(page, names) {
+  setSheet('names', page, names.flatMap(({ key, name, box, state, wide }) => {
+    const badge = document.createElement('button');
+    Object.assign(badge, { type: 'button', tabIndex: -1, textContent: name, title: 'Choose this' });
+    badge.style.cssText = `position:absolute;box-sizing:border-box;width:38px;height:20px;padding:0;overflow:hidden;font:600 11px/18px system-ui,sans-serif;color:#fff;background:${COLOURS[state]};border:1px solid #fff;border-radius:4px;cursor:pointer;pointer-events:auto;`;
+    // Tags get their name on the left, and untagged content on the right, so that they don't cover each other.
+    Object.assign(badge.style, { top: percent(box[1]), left: key.startsWith('loose') ? `min(calc(100% - 38px), calc(${percent(box[0] + box[2])} + 5px))` : `max(0px, calc(${percent(box[0])} - ${wide ? 84 : 43}px))` });
+    badge.addEventListener('click', () => tell('picked', { key }));
+    return [frame(box, `border:1px ${state === 'loose' ? 'dashed' : 'solid'} ${COLOURS[state]};`), badge];
+  }));
+}
+
+// The page that takes up most of the view, told when a person scrolls to another.
+function mainPage() {
+  const view = viewport();
+  if (!view) return null;
+  const visible = ({ rect }) => Math.min(rect.bottom, view.bottom) - Math.max(rect.top, view.top);
+  return pagesOnScreen().sort((a, b) => visible(b) - visible(a))[0]?.page ?? null;
+}
+let told = 1, seen = 1, moving = false;
+function reportPage() {
+  const page = mainPage();
+  if (!moving && page && page !== told && page === seen) {
+    told = page;
+    tell('page', { page });
+  }
+  seen = page;
+}
+
+let turn = 0;
 async function show(page, box) {
-  hideMark();
-  const turn = showing;
-  document.body.append(mark);
+  const mine = ++turn;
+  setMark();
+  moving = true;
+  const found = await goTo(page, box, () => mine !== turn);
+  if (mine !== turn) return;
+  moving = false;
+  told = mainPage();
+  if (found && box) setMark(page, box);
+  tell('shown', { page, found });
+}
+
+async function goTo(page, box, stopped) {
   // Pages can differ in size, so getting to a far page can take some tries.
   for (let tries = 0; tries < 25 && !pageOnScreen(page); tries++) {
     const near = pagesOnScreen().sort((a, b) => Math.abs(a.page - page) - Math.abs(b.page - page))[0];
-    if (!near) break;
+    if (!near) return false;
     await scroll((page - near.page) * (near.rect.height + 12));
-    if (turn !== showing) return;
+    if (stopped()) return false;
   }
-  if (!pageOnScreen(page)) return tell('shown', { page, found: false });
-  for (let tries = 0, last = null, found; tries < 12 && (found = pageOnScreen(page)); tries++) {
-    const { rect } = found, view = viewport();
+  for (let tries = 0, last = null; tries < 12; tries++) {
+    const found = pageOnScreen(page), view = viewport();
+    if (!found || !view) return false;
     const [, y, , height] = box ?? [0, 0, 1, 0];
-    const top = rect.top + y * rect.height - view.top, size = height * rect.height;
+    const top = found.rect.top + y * found.rect.height - view.top, size = height * found.rect.height;
+    if (box && top > 20 && top + size < view.height - 20) break; // already in view
     // In the middle if it fits, and otherwise with its beginning at the top.
     const off = top - (box ? Math.max((view.height - size) / 2, 40) : 12);
     if (Math.abs(off) < 8 || (last !== null && Math.abs(last - off) < 1)) break; // there, or the document ends here
     last = off;
     await scroll(off);
-    if (turn !== showing) return;
+    if (stopped()) return false;
   }
-  if (box) follow(turn, page, box);
-  tell('shown', { page, found: true });
+  return true;
+}
+
+// Darkline has no other way to ask it to save.
+function pressSave() {
+  const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document.querySelector('canvas');
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  for (const type of ['keydown', 'keyup']) target.dispatchEvent(new KeyboardEvent(type, { key: 's', code: 'KeyS', keyCode: 83, ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true }));
 }
 
 addEventListener('message', ({ origin, source, data }) => {
-  if (origin !== location.origin || source !== parent || source === window || data?.darkline !== 'show') return;
-  show(data.page, data.box);
+  if (origin !== location.origin || source !== parent || source === window) return;
+  if (data?.darkline === 'show') show(data.page, data.box);
+  if (data?.darkline === 'names') setNames(data.page, data.names);
+  if (data?.darkline === 'save') pressSave();
 });
 
 globalThis.__readerPwa = {
@@ -171,7 +251,7 @@ globalThis.__readerPwa = {
   setDirty(value) {
     if (dirty === Boolean(value)) return;
     dirty = Boolean(value);
-    if (dirty) hideMark(); // things may have moved
+    if (dirty) { setMark(); setNames(1, []); } // things may have moved
     tell('dirty', { dirty });
   },
   takeLaunched: () => launched.splice(0),

@@ -127,14 +127,17 @@ def tag_place(element, layout, pages):
 
 
 def locate(source, routes):
-    """For each route the page and the box on it. Without a box, only the page is known; without both, it's about the whole file."""
+    """For each route the page and the box on it. Without a box, only the page is known; without both, it's about the whole file.
+    `tags` holds the numbers of the tag and those around it, from the inside out, as in review.inspect."""
     found, wanted = [None] * len(routes), {}
     layout = review.Layout(pdfium.PdfDocument(source))
     with pikepdf.open(source) as pdf:
-        tags = {e.node.objgen: e for e in review.structure(pdf) if e.node.is_indirect} if any('/StructTreeRoot' in r for r in routes) else {}
+        elements = review.structure(pdf) if any('/StructTreeRoot' in r for r in routes) else []
+        numbers = {id(e): i for i, e in enumerate(elements)}
+        tags = {e.node.objgen: e for e in elements if e.node.is_indirect}
         pages = {a.objgen: i for i, page in enumerate(pdf.pages) for a in page.obj.get('/Annots', [])} if tags else {}
         for key, route in enumerate(routes):
-            page, box, tag = PAGE.search(route), None, TAG.findall(route)
+            page, box, tag, chain = PAGE.search(route), None, TAG.findall(route), []
             if page:
                 index = int(page[1])
                 if index >= len(pdf.pages):
@@ -146,15 +149,17 @@ def locate(source, routes):
                 elif STREAM.search(route):
                     wanted.setdefault(index, {})[key] = route
             elif tag and tuple(map(int, tag[-1])) in tags:
-                index, box = tag_place(tags[tuple(map(int, tag[-1]))], layout, pages)
+                element = tags[tuple(map(int, tag[-1]))]
+                chain = [numbers[id(e)] for e in (element, *review.ancestors(element, None))]
+                index, box = tag_place(element, layout, pages)
                 if index is None:
                     continue
             else:
                 continue
-            found[key] = {'page': index + 1, 'box': layout.relative(index, box)}
+            found[key] = {'page': index + 1, 'box': layout.relative(index, box), 'tags': chain}
         if wanted:
-            marked, numbers = drawn(pdf, wanted)
+            marked, steps = drawn(pdf, wanted)
             for index, there in wanted.items():
                 for key in there:
-                    found[key]['box'] = marked.relative(index, marked.area(index, [(index, n) for n in numbers[key]]))
+                    found[key]['box'] = marked.relative(index, marked.area(index, [(index, n) for n in steps[key]]))
     return {'places': found}

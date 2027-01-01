@@ -259,7 +259,17 @@ code { display: block; color: var(--muted); font-size: .8rem; overflow-wrap: any
 .editing iframe[hidden] { display: none; }
 .editing aside { grid-column: 2; padding: 1rem; overflow: auto; border-left: 1px solid var(--line); }
 .editing aside h2 { margin-bottom: .4rem; font-size: 1.1rem; }
-.editing li .quiet { display: block; margin: .3rem 0; }
+.editing .tabs { margin-bottom: 1rem; }
+.editing .tabs[hidden] { display: none; }
+.editing h3 { margin: 1.25rem 0 .25rem; font-size: 1rem; }
+.editing .entries { margin: 0; }
+.editing .entry { padding-right: .25rem; }
+.editing .entry-head .quiet { min-height: 2rem; padding: .15rem .6rem; }
+.editing .choice textarea { flex: 1 1 100%; font: inherit; }
+.editing .choice select { max-width: 100%; }
+.editing .apply { position: sticky; bottom: -1rem; display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem -1rem -1rem; padding: .75rem 1rem; background: var(--bg); border-top: 1px solid var(--line); }
+.editing .apply [aria-disabled=true] { opacity: .6; cursor: default; }
+.editing .apply [hidden] { display: none; }
 .editing li[aria-current] { padding-left: .6rem; border-left: 3px solid var(--accent); }
 .editing .summary { margin-top: .5rem; }
 @media (max-width: 60rem) {

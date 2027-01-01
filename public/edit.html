@@ -17,10 +17,17 @@
   </header>
   <main>
     <iframe id="editor" title="Darkline, the PDF editor"></iframe>
-    <aside aria-labelledby="issues-title">
+    <aside aria-label="Issues and tags">
+      <div id="tabs" class="tabs" role="group" aria-label="Show" hidden>
+        <button type="button" id="show-issues" class="quiet" aria-pressed="true">Issues</button>
+        <button type="button" id="show-tags" class="quiet" aria-pressed="false">Tags</button>
+      </div>
+      <section id="issues" aria-labelledby="issues-title">
       <h2 id="issues-title">Issues</h2>
       <p class="muted">Save in Darkline (Ctrl+S) to scan again. The PDF is saved on this server, not sent to Darkline’s makers. All saves from this visit make one new version; the version you started from stays.</p>
       <div id="report"></div>
+      </section>
+      <section id="tags" aria-label="Tags" hidden></section>
     </aside>
   </main>
 </body>
