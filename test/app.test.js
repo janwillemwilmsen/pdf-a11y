@@ -1,6 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +23,7 @@ function tempStore() {
   folders.push({ dir, store });
   return store;
 }
-after(() => { for (const { dir, store } of folders) { store.close(); rmSync(dir, { recursive: true, force: true }); } });
+after(() => { for (const { dir, store } of folders) { try { store.close(); } catch { /* a test closed it */ } rmSync(dir, { recursive: true, force: true }); } });
 const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
 
 // Starts the app against a stand-in for veraPDF.
@@ -235,7 +236,7 @@ test('the admin page is off without an admin password, and failed checks are not
 
 test('a result still arrives when it cannot be saved', async (t) => {
   const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
-  const app = createServer({ store: { add() { throw new Error('disk full'); } }, verapdfUrl: await listen(upstream) });
+  const app = createServer({ store: { ...tempStore(), add() { throw new Error('disk full'); } }, verapdfUrl: await listen(upstream) });
   const base = await listen(app);
   t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
   const res = await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-' });
@@ -322,7 +323,7 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.match(download.headers.get('content-disposition'), /^attachment;/);
   assert.equal(await download.text(), '%PDF-1.7\nfixed');
   assert.equal(await (await call(`${at}/pdf`)).text(), '%PDF-original');
-  assert.deepEqual((await (await call(at)).json()).repairs.map((r) => r.id), [repaired.id]);
+  assert.deepEqual((await (await call(at)).json()).file.versions.map((v) => v.id), [repaired.id, at.split('/')[3]]);
   assert.equal((await post(`/api/scans/${repaired.id}/repair`)).status, 409);
 
   const review = await (await call(`/api/scans/${repaired.id}/review`)).json();
@@ -417,4 +418,84 @@ test('a history from before repairs existed still opens', async () => {
   assert.equal(added.original.name, 'old.pdf');
   assert.deepEqual(store.get('old').checklist, {});
   assert.equal(store.list().total, 2);
+});
+
+test('scans from before the explorer become files with versions', async () => {
+  const store = tempStore();
+  const { dir } = folders.at(-1);
+  const report = { profileLabel: 'x', passed: false, failedRules: 1, failedChecks: 1 };
+  const first = await store.add('a.pdf', Buffer.from('%PDF-1'), report);
+  await store.add('a.pdf', Buffer.from('%PDF-1'), report);          // the same PDF again
+  const other = await store.add('a.pdf', Buffer.from('%PDF-2'), report); // another PDF with the same name and size
+  await store.add('a-repaired.pdf', Buffer.from('%PDF-3'), report, first.id);
+  await store.add('b.pdf', Buffer.from('%PDF-4'), report, 'deleted');
+  store.close();
+  const db = new DatabaseSync(join(dir, 'scans.db'));
+  db.exec("UPDATE scans SET file_id = NULL; DELETE FROM files; UPDATE scans SET name = 'a.pdf' WHERE original_id IS NULL");
+  db.close();
+  const again = createStore(dir);
+  const { files } = again.files.list(null);
+  assert.deepEqual(files.map((f) => [f.name, f.scans, f.repaired]).sort(), [['a (2).pdf', 1, false], ['a.pdf', 3, true], ['b.pdf', 1, true]]);
+  assert.equal(again.get(other.id).file.name, 'a (2).pdf');
+  again.close();
+  const unchanged = createStore(dir); // starting again changes nothing
+  folders.at(-1).store = unchanged; // closed and removed after the tests
+  assert.equal(unchanged.files.list(null).files.length, 3);
+});
+
+test('folders and files can be made, renamed, moved and found, and only the admin deletes', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  const app = createServer({ store: tempStore(), verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p', adminUser: 'a', adminPassword: 'q' });
+  const base = await listen(app);
+  t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
+  const user = await signIn(base, 'u:p'), admin = await signIn(base, 'a:q');
+  const call = async (method, path, body, headers = user) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
+    return { status: res.status, ...await res.json() };
+  };
+  const upload = (name, folder) => call('POST', `/api/validate${folder ? `?folder=${folder}` : ''}`, '%PDF-', { ...user, 'X-File-Name': encodeURIComponent(name) });
+  const names = async (path) => (await call('GET', path)).files.map((f) => f.name).sort();
+
+  assert.equal((await call('GET', '/api/files', undefined, {})).status, 401);
+  const reports = await call('POST', '/api/folders', { name: ' Reports ' });
+  const year = await call('POST', '/api/folders', { name: '2026', parent: reports.id });
+  assert.equal(reports.name, 'Reports');
+  for (const name of ['', '   ', 5, undefined, 'x'.repeat(201)]) assert.equal((await call('POST', '/api/folders', { name })).status, 400);
+  assert.equal((await call('POST', '/api/folders', { name: 'REPORTS' })).status, 409);
+  assert.equal((await call('POST', '/api/folders', { name: 'x', parent: 'nope' })).status, 404);
+
+  const one = await upload('plan.pdf', year.id);
+  const two = await upload('Plan.PDF', year.id);
+  assert.deepEqual([one.file.folder, one.name, two.name], ['2026', 'plan.pdf', 'Plan (2).pdf']);
+  assert.equal((await upload('x.pdf', randomUUID())).status, 404);
+  const listed = await call('GET', `/api/files?folder=${year.id}`);
+  assert.deepEqual(listed.path.map((p) => p.name), ['Files', 'Reports', '2026']);
+  assert.deepEqual((await call('GET', '/api/files')).folders, [{ id: reports.id, name: 'Reports', files: 0, folders: 1 }]);
+  assert.equal((await call('GET', '/api/files?folder=nope')).status, 404);
+
+  // A new name also goes to the versions; the same name twice in a folder isn't possible.
+  const file = `/api/files/${one.file.id}`;
+  assert.equal((await call('PATCH', file, { name: 'PLAN (2)' })).status, 409);
+  assert.equal((await call('PATCH', file, { name: '.pdf' })).status, 400);
+  assert.equal((await call('PATCH', file, { name: 'Budget' })).name, 'Budget.pdf');
+  assert.equal((await call('GET', `/api/scans/${one.id}`)).name, 'Budget.pdf');
+  const rescan = await call('POST', `/api/scans/${one.id}/rescan`);
+  assert.deepEqual([rescan.name, rescan.file.id, rescan.file.versions.length], ['Budget.pdf', one.file.id, 2]);
+
+  assert.equal((await call('PATCH', file, { folder: null })).status, 200);
+  assert.deepEqual([await names('/api/files'), await names(`/api/files?folder=${year.id}`)], [['Budget.pdf'], ['Plan (2).pdf']]);
+  assert.deepEqual((await call('GET', '/api/files?q=plan%20pdf')).files[0].path.map((p) => p.name), ['Files', 'Reports', '2026']);
+  for (const parent of [reports.id, year.id]) assert.equal((await call('PATCH', `/api/folders/${reports.id}`, { parent })).status, 409);
+  assert.equal((await call('PATCH', `/api/folders/${year.id}`, { parent: null, name: 'Year' })).name, 'Year');
+  assert.equal((await call('PATCH', file, { folder: year.id }, { ...user, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+
+  const remove = (path, who) => call('DELETE', `/admin/api/${path}`, undefined, who);
+  assert.equal((await remove(`files/${one.file.id}`, user)).status, 401);
+  assert.equal((await call('DELETE', file)).status, 404);
+  assert.equal((await remove(`folders/${year.id}`, admin)).status, 409); // not empty
+  assert.equal((await remove(`files/${one.file.id}`, admin)).deleted, 2);
+  assert.equal((await remove(`files/${one.file.id}`, admin)).status, 404);
+  assert.equal((await call('GET', `/api/scans/${one.id}`)).status, 404);
+  assert.equal((await remove(`scans/${two.id}`, admin)).status, 200); // the last version takes its file along
+  assert.equal((await remove(`folders/${year.id}`, admin)).deleted, 1);
 });

@@ -34,6 +34,16 @@ You stay signed in for 14 days, or until you choose **Sign out**. Changing a pas
 
 The server downloads the file and checks it like an upload. Only public addresses on the standard web ports work: files on your own network, or behind a login, need to be uploaded. This stops people from using the server to reach internal systems. The history shows the address without anything after the `?`, because that part can contain access tokens.
 
+## Files
+
+`/files` is an explorer for all stored PDFs. Make folders, add PDFs (each is scanned straight away), rename, move, search, sort, view and download. Everyone who can sign in shares the same folders; only the admin can delete.
+
+- A file shows its newest repaired version, or else its newest scan. Repairing, correcting and scanning again add versions to the same file, and the result page lists them.
+- A new name goes to all versions. Names are unique in a folder: a second `report.pdf` becomes `report (2).pdf`.
+- PDFs checked on `/check` land in the top folder. Files that can't be checked, such as protected PDFs, aren't stored.
+- Only empty folders can be deleted. Deleting a file also deletes all its versions and results.
+- Scans from before the explorer are turned into files once, when this version starts for the first time.
+
 ## History
 
 Every completed check is saved with its file name, date, full result and the PDF itself, which can be viewed from the result. Everyone who can sign in can see all scans and PDFs on `/history`. They stay until they are deleted on `/admin`, so keep an eye on disk space. Scans made before PDFs were stored only show the result.
@@ -86,7 +96,7 @@ The scan checks PDF/UA, not WCAG. A file that passes still needs a person to che
 - `lib/auth.js` handles signing in and out.
 - `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles, fixes and explanations, for the results and for `/help`.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
-- `lib/store.js` saves the scan history and the PDFs. `lib/wcag.js` holds the points of the WCAG checklist.
+- `lib/store.js` saves the scan history and the PDFs. `lib/files.js` holds the folders and files of the explorer. `lib/wcag.js` holds the points of the WCAG checklist.
 - `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the automatic fixes, `review.py` the corrections by a person, `colours.py` the contrast, `phrases.py` the links and words in another language, `server.py` receives the files. Checking keeps working without it.
 - `verapdf/validator.xml` overrides veraPDF's settings. The image's default lists only one location per failed rule; this lists up to 500.
 

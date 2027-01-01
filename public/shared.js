@@ -57,7 +57,7 @@ const pdfUrl = (id) => `/api/scans/${id}/pdf`;
 
 // Shows the PDF in a modal with the browser's own viewer. Phones often can't show PDFs inside a page, hence the link.
 // For a repaired PDF, buttons switch between the two versions, and the invisible changes are listed.
-function openPdf(report) {
+export function openPdf(report) {
   const src = pdfUrl(report.id);
   let frame = el('iframe', { src, title: `PDF: ${report.name}` });
   const newTab = el('a', { href: src, target: '_blank', rel: 'noopener', textContent: 'Open in new tab' });
@@ -292,8 +292,9 @@ export function renderReport(report, level, { config = {}, onNew }) {
     actions.append(el('span', { className: 'muted', textContent: 'The PDF of this scan isn’t stored.' }));
   }
   nodes.push(actions, rescan, message);
-  if (report.repairs?.length) {
-    nodes.push(el('p', { className: 'versions-title' }, el('strong', { textContent: 'Repaired versions' })), list(report.repairs.map((scan) =>
+  const others = report.file?.versions.filter((scan) => scan.id !== report.id) ?? [];
+  if (others.length) {
+    nodes.push(el('p', { className: 'versions-title' }, el('strong', { textContent: 'Other versions of this file' })), list(others.map((scan) =>
       el('span', {}, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name }), ', ', formatDate(scan.scannedAt),
         `, ${plural(scan.failedChecks, 'failed check', 'failed checks')} (${scan.profileLabel})`))));
   }

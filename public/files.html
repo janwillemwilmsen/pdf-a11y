@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Files – PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/nav.js"></script>
+  <script type="module" src="/files.js"></script>
+</head>
+<body class="wide">
+  <nav aria-label="Main">
+    <a href="/">Home</a>
+    <a href="/check">Check files</a>
+    <a href="/files" aria-current="page">Files</a>
+    <a href="/history">History</a>
+    <a href="/help">Help</a>
+    <a href="/admin">Admin</a>
+  </nav>
+  <main>
+    <div class="explorer">
+      <nav id="tree" class="tree" aria-label="Folders"></nav>
+      <div>
+        <ol id="path" class="path" aria-label="Where this folder is"></ol>
+        <h1 id="title" tabindex="-1">Files</h1>
+        <div class="bar">
+          <input type="file" id="upload" class="visually-hidden" accept="application/pdf,.pdf" multiple>
+          <label for="upload" class="button">Add PDF files</label>
+          <button type="button" id="new-folder" class="quiet">New folder</button>
+          <form id="search" role="search">
+            <label for="words" class="visually-hidden">Search file names in all folders</label>
+            <input type="search" id="words" placeholder="Search all folders">
+            <button type="submit" class="quiet">Search</button>
+          </form>
+          <label for="sort">Sort by</label>
+          <select id="sort">
+            <option value="name">Name</option>
+            <option value="newest">Newest scan</option>
+            <option value="issues">Most issues</option>
+          </select>
+        </div>
+        <p id="status" role="status">Loading…</p>
+        <ul id="problems" class="error" hidden></ul>
+        <div id="selection" class="bar selection" role="group" aria-label="Actions for the selection" hidden></div>
+        <div id="table" class="table-wrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <td><input type="checkbox" id="all" aria-label="Select everything here"></td>
+                <th scope="col">Name</th><th scope="col">Result</th><th scope="col">Scanned</th><th scope="col">Size</th><th scope="col">Next step</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p class="note">Drop PDF files anywhere on this page to add them here. Each one is scanned with PDF/UA-1 straight away. Drag a row onto a folder to move it, or select it and choose Move.</p>
+      </div>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <form id="dialog-form" novalidate>
+        <h2 id="dialog-title"></h2>
+        <div id="dialog-body"></div>
+        <p id="dialog-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button type="submit" id="dialog-yes" class="button"></button>
+          <button type="button" id="dialog-no" class="quiet">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>

@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAuth } from './lib/auth.js';
 import { DownloadError, downloadPdf } from './lib/download.js';
 import { GUIDE } from './lib/guidance.js';
+import { FileError } from './lib/files.js';
 import { createLimiter } from './lib/limiter.js';
 import { callRepair, RepairError } from './lib/repair.js';
 import { normaliseReport, PROFILES, ReportError } from './lib/report.js';
@@ -14,6 +15,8 @@ import { cleanChecklist, CRITERIA } from './lib/wcag.js';
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/check': ['check.html', 'text/html; charset=utf-8'],
+  '/files': ['files.html', 'text/html; charset=utf-8'],
+  '/files.js': ['files.js', 'text/javascript; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
   '/scan': ['scan.html', 'text/html; charset=utf-8'],
   '/help': ['help.html', 'text/html; charset=utf-8'],
@@ -50,7 +53,7 @@ function headerName(req) {
 }
 
 function cleanName(name) {
-  return name.replace(/\p{Cc}/gu, '').trim().slice(0, 255) || 'Unnamed.pdf';
+  return name.replace(/\p{Cc}/gu, '').trim().replace(/\.pdf$/i, '').slice(0, 200).concat('.pdf').replace(/^\.pdf$/, 'Unnamed.pdf');
 }
 
 class HttpError extends Error {
@@ -137,6 +140,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
 
   async function validate(req, res, url, source) {
     const profile = profileFrom(url);
+    const { id: folderId } = store.files.needFolder(url.searchParams.get('folder'));
 
     const closed = new AbortController();
     res.on('close', () => closed.abort());
@@ -148,7 +152,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
 
       const report = { ...await check(pdf, profile, closed.signal), ...(sourceUrl && { sourceUrl }) };
       try {
-        return { ...report, ...await store.add(name, pdf, report) };
+        return { ...report, ...await store.add(name, pdf, report, null, {}, { folderId }) };
       } catch (error) {
         // A full disk shouldn't cost someone their result.
         console.error('Saving the scan failed:', error);
@@ -176,7 +180,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       const pdf = await storedPdf(id);
       const report = await check(pdf, profile);
       const { repair, sourceUrl } = scan;
-      return store.add(scan.name, pdf, { ...report, ...(repair && { repair }), ...(sourceUrl && { sourceUrl }) }, scan.originalId, scan.checklist);
+      return store.add(scan.name, pdf, { ...report, ...(repair && { repair }), ...(sourceUrl && { sourceUrl }) }, scan.originalId, scan.checklist, { fileId: scan.file.id });
     });
   }
 
@@ -194,7 +198,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     if (scan.repair) throw new HttpError(409, 'This version is already repaired.');
     return saveRepair(scan, 'repair', { name: scan.name }, (pdf, report, result) => {
       const before = { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks };
-      return store.add(`${scan.name.replace(/\.pdf$/i, '').slice(0, 240)}-repaired.pdf`, pdf, { ...report, repair: { ...result, before } }, id);
+      return store.add(scan.name, pdf, { ...report, repair: { ...result, before } }, id, {}, { fileId: scan.file.id });
     });
   }
 
@@ -278,7 +282,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
         title: { ...result.title, changed: scan.repair.title.changed || result.title.changed },
         lang: { ...result.lang, changed: scan.repair.lang.changed || result.lang.changed },
       };
-      return store.add(scan.name, pdf, { ...report, repair: merged }, scan.originalId, store.get(id)?.checklist);
+      return store.add(scan.name, pdf, { ...report, repair: merged }, scan.originalId, store.get(id)?.checklist, { fileId: scan.file.id });
     });
   }
 
@@ -320,6 +324,19 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     const before = Number(url.searchParams.get('before') ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(before)) throw new HttpError(400, 'Invalid page.');
     return store.list({ before });
+  }
+
+  function listFiles(url) {
+    const words = url.searchParams.get('q');
+    return words === null ? store.files.list(url.searchParams.get('folder')) : store.files.search(words);
+  }
+
+  // New names and places for files and folders. Deleting them is for the admin.
+  async function changeFiles(kind, id, req) {
+    const input = await readJson(req);
+    if (!input || typeof input !== 'object') throw new HttpError(400, 'Enter a name.');
+    if (!id) return store.files.addFolder(input.name, input.parent);
+    return kind === 'folders' ? store.files.changeFolder(id, input) : store.files.changeFile(id, input);
   }
 
   function found(value) {
@@ -380,6 +397,13 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (route === 'POST /api/validate-url') return send(200, await validate(req, res, url, fromUrl));
       if (route === 'GET /api/scans') return send(200, listScans(url));
       if (route === 'DELETE /admin/api/scans') return send(200, { deleted: store.removeAll() });
+      if (route === 'GET /api/files') return send(200, listFiles(url));
+      if (route === 'POST /api/folders') return send(200, await changeFiles('folders', null, req));
+      const [, asAdmin, kind, itemId] = /^(\/admin)?\/api\/(files|folders)\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
+      if (itemId && !asAdmin && req.method === 'PATCH') return send(200, await changeFiles(kind, itemId, req));
+      if (itemId && asAdmin && req.method === 'DELETE') {
+        return send(200, { deleted: kind === 'folders' ? store.files.removeFolder(itemId) : found(store.removeFile(itemId)) });
+      }
       const [, pdfId] = /^\/api\/scans\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (pdfId && req.method === 'GET') return await sendPdf(res, pdfId, url.searchParams.has('download'));
       const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|edits)$/.exec(url.pathname) ?? [];
@@ -404,7 +428,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       }
       throw new HttpError(404, 'Not found.');
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : error instanceof ReportError || error instanceof DownloadError || error instanceof RepairError ? 422 : 500;
+      const status = error instanceof HttpError || error instanceof FileError ? error.status : error instanceof ReportError || error instanceof DownloadError || error instanceof RepairError ? 422 : 500;
       if (status === 500 && !res.destroyed) console.error(error);
       const message = status === 500 ? 'Something went wrong while checking this file.' : error.message;
       // Close when the upload wasn't fully read, so the rest isn't parsed as a new request.
