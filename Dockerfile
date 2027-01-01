@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package.json server.js ./
 COPY lib ./lib
 COPY public ./public
+COPY darkline ./darkline
 # Scan history; owned by the unprivileged user, so a new volume is writable for it
 RUN mkdir /data && chown node:node /data
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 DATA_DIR=/data

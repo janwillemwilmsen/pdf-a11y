@@ -44,6 +44,17 @@ The server downloads the file and checks it like an upload. Only public addresse
 - Only empty folders can be deleted. Deleting a file also deletes all its versions and results.
 - Scans from before the explorer are turned into files once, when this version starts for the first time.
 
+## Editing in Darkline
+
+[Darkline](https://github.com/anomalyco/darkline) is a free PDF editor (MIT or Apache 2.0) that runs in the browser. Click a file in the explorer, or **Edit in Darkline** on its result page, to open the current version with the issues next to it. The badge in the **Result** column opens the scan result.
+
+- **Save** (Ctrl+S) sends the PDF back to the checker, which scans it and updates the issues. All saves of one visit make one new version; the version you started from stays.
+- Exports and copies under another name go to your own computer.
+- Editing can damage tags, which is why every save is scanned. veraPDF's result counts, not Darkline's own accessibility check, which is smaller.
+- PDFs stay on your server and in your browser: the page isn't allowed to contact other sites. Darkline's text recognition downloads its models from its makers, so that doesn't work here.
+
+Darkline's ready-made browser version is in `darkline/web`, compressed but otherwise unchanged. `darkline/bridge.js` replaces one of its files, to open and save files here. `node darkline/update.mjs <version>` fetches a newer one; test opening and saving after that.
+
 ## History
 
 Every completed check is saved with its file name, date, full result and the PDF itself, which can be viewed from the result. Everyone who can sign in can see all scans and PDFs on `/history`. They stay until they are deleted on `/admin`, so keep an eye on disk space. Scans made before PDFs were stored only show the result.
@@ -98,6 +109,7 @@ The scan checks PDF/UA, not WCAG. A file that passes still needs a person to che
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
 - `lib/store.js` saves the scan history and the PDFs. `lib/files.js` holds the folders and files of the explorer. `lib/wcag.js` holds the points of the WCAG checklist.
 - `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the automatic fixes, `review.py` the corrections by a person, `colours.py` the contrast, `phrases.py` the links and words in another language, `server.py` receives the files. Checking keeps working without it.
+- `darkline/` holds the editor; `lib/darkline.js` gives its files to people who are signed in.
 - `verapdf/validator.xml` overrides veraPDF's settings. The image's default lists only one location per failed rule; this lists up to 500.
 
 veraPDF and the repair service process uploads inside their containers, which have no internet access. The local port is only open to your own computer. Use the Coolify setup below to put it online.

@@ -240,6 +240,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
     el('p', { className: 'muted' }, 'Scanned ', formatDate(report.scannedAt),
       ` · ${report.profileLabel} · ${plural(report.passedRules, 'rule', 'rules')} passed · ${formatSize(report.size)}`),
     report.about ? el('p', { className: 'muted', textContent: describePdf(report.about) }) : '',
+    report.editSession && !report.repair ? el('p', { className: 'muted', textContent: 'This version was edited by hand in Darkline.' }) : '',
     report.sourceUrl ? el('p', { className: 'muted source', textContent: `From ${report.sourceUrl}` }) : '',
   ];
   const download = el('button', { type: 'button', className: 'quiet', textContent: 'Download report (JSON)' });
@@ -272,6 +273,10 @@ export function renderReport(report, level, { config = {}, onNew }) {
           else onNew(made);
         }));
       actions.prepend(fix);
+    }
+    // Darkline opens the current version of a file, so older ones don't get the link.
+    if (config.darkline && report.file?.current === report.id) {
+      actions.append(el('a', { href: `/edit?file=${report.file.id}`, textContent: 'Edit in Darkline' }));
     }
     const standard = el('select', { id: `standard-${report.id}` });
     standard.append(...Object.entries(config.profiles ?? { [report.profile]: report.profileLabel })
@@ -307,7 +312,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
   return nodes;
 }
 
-function renderIssue(issue) {
+export function renderIssue(issue) {
   const where = issue.pages.length
     ? `${issue.pages.length === 1 ? 'Page' : 'Pages'} ${formatPages(issue.pages)}${issue.truncated ? ' and possibly more' : ''}`
     : null;

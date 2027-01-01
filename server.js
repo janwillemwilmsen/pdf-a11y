@@ -9,6 +9,7 @@ import { FileError } from './lib/files.js';
 import { createLimiter } from './lib/limiter.js';
 import { callRepair, RepairError } from './lib/repair.js';
 import { normaliseReport, PROFILES, ReportError } from './lib/report.js';
+import { hasDarkline, sendDarkline } from './lib/darkline.js';
 import { createStore } from './lib/store.js';
 import { cleanChecklist, CRITERIA } from './lib/wcag.js';
 
@@ -17,6 +18,8 @@ const STATIC = {
   '/check': ['check.html', 'text/html; charset=utf-8'],
   '/files': ['files.html', 'text/html; charset=utf-8'],
   '/files.js': ['files.js', 'text/javascript; charset=utf-8'],
+  '/edit': ['edit.html', 'text/html; charset=utf-8'],
+  '/edit.js': ['edit.js', 'text/javascript; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
   '/scan': ['scan.html', 'text/html; charset=utf-8'],
   '/help': ['help.html', 'text/html; charset=utf-8'],
@@ -200,6 +203,40 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       const before = { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks };
       return store.add(scan.name, pdf, { ...report, repair: { ...result, before } }, id, {}, { fileId: scan.file.id });
     });
+  }
+
+  // A save from Darkline (darkline/bridge.js). `base` is the version it was made from, `session` the visit:
+  // its saves replace each other, so saving often doesn't fill the history.
+  async function saveEdited(fileId, url, req) {
+    const session = url.searchParams.get('session') ?? '';
+    const base = store.get(url.searchParams.get('base') ?? '');
+    if (!base || base.file.id !== fileId) throw new HttpError(404, 'The version you’re editing was deleted. Save a copy to your computer instead.');
+    if (!/^[0-9a-f-]{36}$/.test(session)) throw new HttpError(400, 'Invalid session.');
+    return limit(async () => {
+      const { pdf } = await fromUpload(req);
+      const report = await check(pdf, base.profile);
+      const { repair, sourceUrl } = base;
+      const made = await store.add(base.name, pdf, {
+        ...report, editSession: session, ...(sourceUrl && { sourceUrl }), ...(repair && { repair: await afterEditing(repair, pdf) }),
+      }, base.originalId, base.checklist, { fileId });
+      if (base.editSession === session) {
+        store.remove(base.id);
+        return store.get(made.id);
+      }
+      return made;
+    });
+  }
+
+  // The title and language may have changed in the editor; the forms must not put the old ones back.
+  async function afterEditing(repair, pdf) {
+    const note = 'Edited by hand in Darkline';
+    const next = { ...repair, sameLook: false, changes: repair.changes.includes(note) ? repair.changes : [...repair.changes, note] };
+    try {
+      const { title, lang } = await callRepair(repairUrl, 'inspect', pdf);
+      if (title) next.title = { ...repair.title, value: title, suggested: false };
+      if (lang) next.lang = { ...repair.lang, value: lang, suggested: false };
+    } catch { /* the earlier values stay */ }
+    return next;
   }
 
   function repairedScan(id) {
@@ -400,10 +437,14 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (route === 'GET /api/files') return send(200, listFiles(url));
       if (route === 'POST /api/folders') return send(200, await changeFiles('folders', null, req));
       const [, asAdmin, kind, itemId] = /^(\/admin)?\/api\/(files|folders)\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
+      if (itemId && !asAdmin && kind === 'files' && req.method === 'GET') return send(200, store.files.open(itemId));
       if (itemId && !asAdmin && req.method === 'PATCH') return send(200, await changeFiles(kind, itemId, req));
       if (itemId && asAdmin && req.method === 'DELETE') {
         return send(200, { deleted: kind === 'folders' ? store.files.removeFolder(itemId) : found(store.removeFile(itemId)) });
       }
+      const [, editedId] = /^\/api\/files\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
+      if (editedId && req.method === 'PUT') return send(200, await saveEdited(editedId, url, req));
+      if (req.method === 'GET' && url.pathname.startsWith('/darkline/') && await sendDarkline(url.pathname.slice('/darkline/'.length), req, res)) return;
       const [, pdfId] = /^\/api\/scans\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (pdfId && req.method === 'GET') return await sendPdf(res, pdfId, url.searchParams.has('download'));
       const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|edits)$/.exec(url.pathname) ?? [];
@@ -421,7 +462,7 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (part === 'find' && req.method === 'POST') return send(200, await findWords(reviewId, req));
       if (part === 'checklist' && req.method === 'PUT') return send(200, await saveChecklist(reviewId, req));
       if (route === 'GET /api/guide') return send(200, GUIDE);
-      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl), criteria: CRITERIA });
+      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl), darkline: hasDarkline, criteria: CRITERIA });
       if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
         const [file, type] = STATIC[url.pathname];
         return send(200, await readFile(new URL(`./public/${file}`, import.meta.url)), type);

@@ -420,6 +420,47 @@ test('a history from before repairs existed still opens', async () => {
   assert.equal(store.list().total, 2);
 });
 
+test('Darkline is there for signed-in people, and its saves become one version per visit', async (t) => {
+  const upstream = http.createServer((req, res) => req.resume().on('end', () => res.end(JSON.stringify(fixture('fail')))));
+  const app = createServer({ store: tempStore(), verapdfUrl: await listen(upstream), authUser: 'u', authPassword: 'p' });
+  const base = await listen(app);
+  t.after(() => { for (const s of [app, upstream]) { s.close(); s.closeAllConnections(); } });
+  const user = await signIn(base, 'u:p');
+  const call = (path, options) => fetch(base + path, { ...options, headers: { ...user, ...options?.headers } });
+
+  assert.equal((await fetch(`${base}/darkline/`)).status, 401);
+  const page = await call('/darkline/');
+  const html = await page.text();
+  assert.match(html, /<title>Darkline<\/title>/);
+  assert.match(page.headers.get('content-security-policy'), /connect-src 'self';.*frame-ancestors 'self'/);
+  assert.equal((await call('/darkline/', { headers: { 'If-None-Match': page.headers.get('etag') } })).status, 304);
+  // Every file that the page asks for is there, with the size it expects for the largest.
+  for (const [, path] of html.matchAll(/(?:href|src)="\.\/([^"]+\.(?:js|wasm|data|png|svg))"/g)) assert.equal((await call(`/darkline/${path}`, { method: 'GET' }).then(async (r) => { await r.body.cancel(); return r.status; })), 200, path);
+  const wasm = await call(`/darkline/${/name="wasm-path" content="\.\/([^"]+)"/.exec(html)[1]}`);
+  assert.equal(wasm.headers.get('content-type'), 'application/wasm');
+  assert.equal((await wasm.arrayBuffer()).byteLength, Number(/name="wasm-bytes" content="(\d+)"/.exec(html)[1]));
+  assert.match(await (await call('/darkline/pwa.js')).text(), /showSaveFilePicker/); // our bridge
+  for (const path of ['VERSION', '..%2f..%2fserver.js', 'nope.js', 'drive.js']) assert.equal((await call(`/darkline/${path}`)).status, 404);
+  assert.equal((await (await call('/api/config')).json()).darkline, true);
+
+  const scan = await (await call('/api/validate', { method: 'POST', body: '%PDF-1', headers: { 'X-File-Name': 'a.pdf' } })).json();
+  const open = async () => (await call(`/api/files/${scan.file.id}`)).json();
+  assert.deepEqual([(await open()).name, (await open()).scanId], ['a.pdf', scan.id]);
+  const save = (from, session, body = '%PDF-2') => call(`/api/files/${scan.file.id}/pdf?base=${from}&session=${session}`, { method: 'PUT', body });
+  const visit = randomUUID();
+  assert.equal((await save(randomUUID(), visit)).status, 404);
+  assert.equal((await save(scan.id, 'x')).status, 400);
+  assert.equal((await save(scan.id, visit, 'no pdf')).status, 415);
+  const first = await (await save(scan.id, visit)).json();
+  const second = await (await save(first.id, visit, '%PDF-3')).json();
+  assert.deepEqual(second.file.versions.map((v) => v.id), [second.id, scan.id]);
+  assert.equal(second.file.current, second.id);
+  assert.equal(await (await call(`/api/scans/${scan.id}/pdf`)).text(), '%PDF-1');
+  assert.equal(await (await call(`/api/scans/${second.id}/pdf`)).text(), '%PDF-3');
+  const third = await (await save(second.id, randomUUID(), '%PDF-4')).json(); // another visit
+  assert.equal(third.file.versions.length, 3);
+});
+
 test('scans from before the explorer become files with versions', async () => {
   const store = tempStore();
   const { dir } = folders.at(-1);

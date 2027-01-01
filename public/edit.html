@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Edit – PDF accessibility checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/edit.js"></script>
+</head>
+<body class="editing">
+  <header>
+    <a id="back" href="/files">Files</a>
+    <h1 id="name">Edit</h1>
+    <p id="status" role="status">Loading…</p>
+  </header>
+  <main>
+    <iframe id="editor" title="Darkline, the PDF editor"></iframe>
+    <aside aria-labelledby="issues-title">
+      <h2 id="issues-title">Issues</h2>
+      <p class="muted">Save in Darkline (Ctrl+S) to scan again. The PDF is saved on this server, not sent to Darkline’s makers. All saves from this visit make one new version; the version you started from stays.</p>
+      <div id="report"></div>
+    </aside>
+  </main>
+</body>
+</html>

@@ -77,7 +77,10 @@ function renderRow(item) {
     renderSelection();
   });
   const isFolder = item.kind === 'folders';
-  const link = el('a', { href: isFolder ? folderUrl(item.id) : `/scan?id=${item.scanId}`, textContent: item.name, className: isFolder ? 'folder' : 'file' });
+  // A file opens in Darkline, and its result has a link of its own.
+  const inDarkline = !isFolder && config.darkline && item.hasPdf;
+  const result = `/scan?id=${item.scanId}`;
+  const link = el('a', { href: isFolder ? folderUrl(item.id) : inDarkline ? `/edit?file=${item.id}` : result, textContent: item.name, className: isFolder ? 'folder' : 'file' });
   link.dataset.name = key;
   const row = el('tr', { draggable: true },
     el('td', {}, box),
@@ -99,7 +102,7 @@ function renderRow(item) {
       }
     }
     row.append(
-      el('td', {}, resultBadge(item.passed), el('span', { className: 'issue-count', textContent: [
+      el('td', {}, inDarkline ? el('a', { href: result, className: 'result-link', ariaLabel: `${item.passed ? 'Passed' : 'Issues found'}, result of ${item.name}` }, resultBadge(item.passed)) : resultBadge(item.passed), el('span', { className: 'issue-count', textContent: [
         item.passed ? '' : plural(item.failedRules, 'issue', 'issues'), item.repaired ? 'repaired' : ''].filter(Boolean).join(', ') })),
       el('td', {}, formatDate(item.scannedAt), el('span', { className: 'issue-count', textContent: item.scans > 1 ? `${item.scans} versions` : '' })),
       el('td', { className: 'size', textContent: formatSize(item.size) }),
@@ -141,6 +144,8 @@ function renderSelection() {
     ...[
       single && stored && button('View PDF', (node) => act(node, 'Opening…', async () => { openPdf(await api(`/api/scans/${one.scanId}`)); say(); })),
       single && stored && el('a', { href: `/api/scans/${one.scanId}/pdf?download`, textContent: 'Download' }),
+      single && el('a', { href: `/scan?id=${one.scanId}`, textContent: 'Result' }),
+      single && stored && config.darkline && el('a', { href: `/edit?file=${one.id}`, textContent: 'Edit in Darkline' }),
       single && button('Rename', () => rename(one)),
       button('Move', () => move(list)),
       stored && button('Scan again', (node) => rescan(node, files)),
