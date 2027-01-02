@@ -4,7 +4,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAuth } from './lib/auth.js';
 import { DownloadError, downloadPdf } from './lib/download.js';
-import { GUIDE } from './lib/guidance.js';
+import { AUTOMATIC, GUIDE } from './lib/guidance.js';
 import { FileError } from './lib/files.js';
 import { createLimiter } from './lib/limiter.js';
 import { callRepair, RepairError } from './lib/repair.js';
@@ -19,7 +19,10 @@ const STATIC = {
   '/files': ['files.html', 'text/html; charset=utf-8'],
   '/files.js': ['files.js', 'text/javascript; charset=utf-8'],
   '/edit': ['edit.html', 'text/html; charset=utf-8'],
-  '/tags.js': ['tags.js', 'text/javascript; charset=utf-8'],
+  '/content.js': ['content.js', 'text/javascript; charset=utf-8'],
+  '/cells.js': ['cells.js', 'text/javascript; charset=utf-8'],
+  '/issues.js': ['issues.js', 'text/javascript; charset=utf-8'],
+  '/model.js': ['model.js', 'text/javascript; charset=utf-8'],
   '/tagging.js': ['tagging.js', 'text/javascript; charset=utf-8'],
   '/edit.js': ['edit.js', 'text/javascript; charset=utf-8'],
   '/history': ['history.html', 'text/html; charset=utf-8'],
@@ -33,8 +36,6 @@ const STATIC = {
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/history.js': ['history.js', 'text/javascript; charset=utf-8'],
   '/help.js': ['help.js', 'text/javascript; charset=utf-8'],
-  '/review': ['review.html', 'text/html; charset=utf-8'],
-  '/review.js': ['review.js', 'text/javascript; charset=utf-8'],
   '/wcag.js': ['wcag.js', 'text/javascript; charset=utf-8'],
   '/scan.js': ['scan.js', 'text/javascript; charset=utf-8'],
   '/shared.js': ['shared.js', 'text/javascript; charset=utf-8'],
@@ -177,15 +178,16 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     if (!repairUrl) throw new HttpError(503, 'Repairing is switched off on this server.');
   }
 
-  // The three actions below finish even when the visitor leaves; the result is then in the history.
+  // The actions below finish even when the visitor leaves; the result is then in the history.
   async function rescan(id, url) {
     const scan = found(store.get(id));
+    if (scan.file.current !== id) throw new HttpError(409, 'This is an older version. Make it the current one first, then scan it again.');
     const profile = profileFrom(url, scan.profile);
     return limit(async () => {
       const pdf = await storedPdf(id);
       const report = await check(pdf, profile);
       const { repair, sourceUrl } = scan;
-      return store.add(scan.name, pdf, { ...report, ...(repair && { repair }), ...(sourceUrl && { sourceUrl }) }, scan.originalId, scan.checklist, { fileId: scan.file.id });
+      return store.add(scan.name, pdf, { ...report, made: 'scan', ...(repair && { repair }), ...(sourceUrl && { sourceUrl }) }, scan.originalId, scan.checklist, { fileId: scan.file.id });
     });
   }
 
@@ -198,13 +200,39 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     });
   }
 
-  async function repair(id) {
+  // Every change is a new version of the same file. `originalId` leads to the PDF as it was uploaded.
+  const addVersion = (scan, pdf, report) => store.add(scan.name, pdf, { ...report, ...(scan.sourceUrl && { sourceUrl: scan.sourceUrl }) },
+    scan.originalId ?? scan.id, store.get(scan.id)?.checklist ?? scan.checklist, { fileId: scan.file.id });
+
+  // What was changed in this version and the ones before it, by the automatic fixes and by hand.
+  // `confirmed` holds the title and language if a person gave them.
+  function addChanges(scan, result, confirmed = {}) {
+    const before = scan.repair ?? { changes: [], warnings: [], sameLook: true, before: { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks } };
+    const field = (name) => ({ ...result[name], changed: Boolean(before[name]?.changed || result[name].changed),
+      suggested: result[name].suggested || Boolean(confirmed[name] === undefined && before[name]?.suggested && before[name].value === result[name].value) });
+    return {
+      ...before,
+      ...(result.method && { method: result.method }),
+      changes: [...before.changes, ...result.changes],
+      warnings: [...new Set([...result.warnings, ...before.warnings])],
+      imagesWithout: result.imagesWithout,
+      outlineMade: Boolean(before.outlineMade || result.outlineMade),
+      sameLook: before.sameLook && result.sameLook,
+      title: field('title'),
+      lang: field('lang'),
+    };
+  }
+
+  // The automatic fixes. Only ever when a person asks for them, and always a version of their own.
+  function repair(id) {
     const scan = found(store.get(id));
-    if (scan.repair) throw new HttpError(409, 'This version is already repaired.');
-    return saveRepair(scan, 'repair', { name: scan.name }, (pdf, report, result) => {
-      const before = { profile: scan.profile, failedRules: scan.failedRules, failedChecks: scan.failedChecks };
-      return store.add(scan.name, pdf, { ...report, repair: { ...result, before } }, id, {}, { fileId: scan.file.id });
-    });
+    return saveRepair(scan, 'repair', { name: scan.name }, (pdf, report, result) => addVersion(scan, pdf, { ...report, made: 'auto', repair: addChanges(scan, result) }));
+  }
+
+  // An older version becomes the current one again, as a copy, so nothing is lost.
+  async function restore(id) {
+    const { id: _, name, size, scannedAt, checklist, hasPdf, original, originalId, file, editSession, ...report } = found(store.get(id));
+    return addVersion({ ...report, id, name, checklist, originalId, file }, await storedPdf(id), { ...report, made: 'restored' });
   }
 
   // A save from Darkline (darkline/bridge.js). `base` is the version it was made from, `session` the visit:
@@ -217,10 +245,9 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     return limit(async () => {
       const { pdf } = await fromUpload(req);
       const report = await check(pdf, base.profile);
-      const { repair, sourceUrl } = base;
-      return replaceInSession(base, session, store.add(base.name, pdf, {
-        ...report, editSession: session, ...(sourceUrl && { sourceUrl }), ...(repair && { repair: await afterEditing(repair, pdf) }),
-      }, base.originalId, base.checklist, { fileId }));
+      const { repair } = base;
+      const changes = repair && await afterEditing(repair, pdf);
+      return replaceInSession(base, session, addVersion(base, pdf, { ...report, made: 'edit', editSession: session, ...(changes && { repair: changes }) }));
     });
   }
 
@@ -245,26 +272,22 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
     return next;
   }
 
-  // Where on the pages an issue is, in the order of its locations. Without the repair service only the page numbers are known.
-  async function placesOf(id, issueId) {
-    const scan = found(store.get(id));
-    const locations = scan.issues.find((issue) => issue.id === issueId)?.locations.slice(0, 50);
-    if (!locations) throw new HttpError(404, 'This issue isn’t in the result.');
-    if (!repairUrl) return { places: locations.map(({ page }) => page ? { page, box: null } : null) };
-    const { places } = await callRepair(repairUrl, 'locate', await storedPdf(id), { routes: locations.map(({ context }) => context) }, 60_000);
-    return { places };
+  // Where on the pages the issues are: { issue: places in the order of its locations }, at most 50 each.
+  // Without the repair service only the page numbers are known.
+  async function placesOf(id) {
+    const { issues } = found(store.get(id));
+    const wanted = issues.flatMap((issue) => issue.locations.slice(0, 50).map((location) => ({ issue: issue.id, ...location })));
+    let places = wanted.map(({ page }) => (page ? { page, box: null } : null));
+    if (repairUrl && wanted.length) ({ places } = await callRepair(repairUrl, 'locate', await storedPdf(id), { routes: wanted.map(({ context }) => context) }, 120_000));
+    const byIssue = Object.fromEntries(issues.map((issue) => [issue.id, []]));
+    wanted.forEach(({ issue }, i) => byIssue[issue].push(places[i]));
+    return { places: byIssue };
   }
 
-  function repairedScan(id) {
-    const scan = found(store.get(id));
-    if (!scan.repair) throw new HttpError(409, 'Repair this PDF first.');
-    return scan;
-  }
-
-  // What a person can correct in a repaired PDF.
+  // What a person can correct in a PDF.
   async function inspect(id) {
     needRepair();
-    const scan = repairedScan(id);
+    const scan = found(store.get(id));
     const { file, ...items } = await callRepair(repairUrl, 'inspect', await storedPdf(id));
     return { scan, items };
   }
@@ -272,22 +295,22 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
   // Slower than `inspect`, so the review screen asks for it separately.
   async function measure(id) {
     needRepair();
-    repairedScan(id);
-    const { file, ...found } = await callRepair(repairUrl, 'measure', await storedPdf(id));
-    return found;
+    found(store.get(id));
+    const { file, ...measured } = await callRepair(repairUrl, 'measure', await storedPdf(id));
+    return measured;
   }
 
   async function findWords(id, req) {
     needRepair();
-    repairedScan(id);
+    found(store.get(id));
     const { page, text } = await readJson(req) ?? {};
     if (!Number.isSafeInteger(page) || typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'Enter the words to look for.');
-    const { found } = await callRepair(repairUrl, 'find', await storedPdf(id), { page, text });
-    return { found };
+    const { found: words } = await callRepair(repairUrl, 'find', await storedPdf(id), { page, text });
+    return { found: words };
   }
 
   async function saveChecklist(id, req) {
-    repairedScan(id);
+    found(store.get(id));
     const checklist = cleanChecklist(await readJson(req));
     if (!checklist) throw new HttpError(400, 'This isn’t a checklist.');
     store.saveChecklist(id, checklist);
@@ -317,30 +340,19 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
 
   // Saves corrections by a person as a new version. The repair service checks everything but the title and language.
   async function correct(id, req) {
-    const scan = repairedScan(id);
+    const scan = found(store.get(id));
     const input = await readJson(req);
-    const title = typeof input?.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
-    if (!title || title.length > 500) throw new HttpError(400, 'Enter a title of at most 500 characters.');
-    // Corrections made next to Darkline belong to a visit there, see `saveEdited`.
+    if (!input || typeof input !== 'object') throw new HttpError(400, 'There is nothing to save.');
+    // Without a title or language, those of the PDF stay as they are.
+    const title = input.title === undefined ? undefined : typeof input.title === 'string' ? input.title.replace(/\p{Cc}/gu, ' ').trim() : '';
+    if (title !== undefined && (!title || title.length > 500)) throw new HttpError(400, 'Enter a title of at most 500 characters.');
+    // Corrections belong to a visit, like the saves in Darkline: see `saveEdited`.
     const session = input.session ?? null;
     if (session !== null && !isSession(session)) throw new HttpError(400, 'Invalid session.');
-    if (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang)) throw new HttpError(400, 'Choose a language.');
+    if (input.lang !== undefined && (typeof input.lang !== 'string' || !/^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(input.lang))) throw new HttpError(400, 'Choose a language.');
     const { images, links, newLinks, headings, lists, tables, moves, untagged, outline, colours, langs, phrases } = input;
-    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, newLinks, headings, lists, tables, moves, untagged, outline, colours, langs, phrases }, (pdf, report, result) => {
-      const { repair: before } = scan;
-      const merged = {
-        ...before,
-        changes: [...before.changes, ...result.changes],
-        warnings: [...result.warnings, ...before.warnings],
-        imagesWithout: result.imagesWithout,
-        outlineMade: before.outlineMade || result.outlineMade,
-        sameLook: before.sameLook && result.sameLook,
-        title: { ...result.title, changed: scan.repair.title.changed || result.title.changed },
-        lang: { ...result.lang, changed: scan.repair.lang.changed || result.lang.changed },
-      };
-      return replaceInSession(scan, session, store.add(scan.name, pdf, { ...report, repair: merged, ...(session && { editSession: session }) },
-        scan.originalId, store.get(id)?.checklist, { fileId: scan.file.id }));
-    });
+    return saveRepair(scan, 'edit', { title, lang: input.lang, images, links, newLinks, headings, lists, tables, moves, untagged, outline, colours, langs, phrases }, (pdf, report, result) => replaceInSession(scan, session,
+      addVersion(scan, pdf, { ...report, made: 'edit', repair: addChanges(scan, result, { title, lang: input.lang }), ...(session && { editSession: session }) })));
   }
 
   async function health() {
@@ -463,15 +475,16 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
         return send(200, { deleted: kind === 'folders' ? store.files.removeFolder(itemId) : found(store.removeFile(itemId)) });
       }
       const [, placedId] = /^\/api\/scans\/([0-9a-f-]{36})\/places$/.exec(url.pathname) ?? [];
-      if (placedId && req.method === 'GET') return send(200, await placesOf(placedId, url.searchParams.get('issue')));
+      if (placedId && req.method === 'GET') return send(200, await placesOf(placedId));
       const [, editedId] = /^\/api\/files\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (editedId && req.method === 'PUT') return send(200, await saveEdited(editedId, url, req));
       if (req.method === 'GET' && url.pathname.startsWith('/darkline/') && await sendDarkline(url.pathname.slice('/darkline/'.length), req, res)) return;
       const [, pdfId] = /^\/api\/scans\/([0-9a-f-]{36})\/pdf$/.exec(url.pathname) ?? [];
       if (pdfId && req.method === 'GET') return await sendPdf(res, pdfId, url.searchParams.has('download'));
-      const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|repair|edits)$/.exec(url.pathname) ?? [];
+      const [, scanId, action] = /^\/api\/scans\/([0-9a-f-]{36})\/(rescan|restore|repair|edits)$/.exec(url.pathname) ?? [];
       if (scanId && req.method === 'POST') {
         if (action === 'rescan') return send(200, await rescan(scanId, url));
+        if (action === 'restore') return send(200, await restore(scanId));
         return send(200, action === 'repair' ? await repair(scanId) : await correct(scanId, req));
       }
       const [, area, id] = /^(\/admin)?\/api\/scans\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
@@ -483,8 +496,12 @@ export function createServer({ verapdfUrl, repairUrl, store, maxFileMb = 100, co
       if (part === 'measure' && req.method === 'GET') return send(200, await measure(reviewId), undefined, { 'Cache-Control': 'private, max-age=600' });
       if (part === 'find' && req.method === 'POST') return send(200, await findWords(reviewId, req));
       if (part === 'checklist' && req.method === 'PUT') return send(200, await saveChecklist(reviewId, req));
+      if (route === 'GET /review') { // an address from before everything was in one place
+        const scan = store.get(url.searchParams.get('id') ?? '');
+        return send(302, '', undefined, { Location: scan ? `/edit?file=${scan.file.id}` : '/files' });
+      }
       if (route === 'GET /api/guide') return send(200, GUIDE);
-      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl), darkline: hasDarkline, criteria: CRITERIA });
+      if (route === 'GET /api/config') return send(200, { maxFileMb, concurrency, profiles: PROFILES, repair: Boolean(repairUrl), darkline: hasDarkline, criteria: CRITERIA, automatic: AUTOMATIC });
       if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
         const [file, type] = STATIC[url.pathname];
         return send(200, await readFile(new URL(`./public/${file}`, import.meta.url)), type);

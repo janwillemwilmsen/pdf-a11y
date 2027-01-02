@@ -25,6 +25,9 @@ SETTINGS = {'Td', 'TD', 'Tm', 'T*', 'Tc', 'Tw', 'Tz', 'TL', 'Tf', 'Tr', 'Ts', 'g
             'gs', 'w', 'J', 'j', 'M', 'd', 'ri', 'i'}
 # Tags that only group other tags, so new tags can go between their parts.
 CONTAINERS = {'Document', 'DocumentFragment', 'Part', 'Art', 'Sect', 'Div', 'Aside', 'BlockQuote', 'NonStruct'}
+PICTURES = ('Figure', 'Formula')
+# Inside these, only pieces of text can stand, not paragraphs or headings.
+TEXTS = {'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Lbl', 'Span', 'Link', 'Caption'}
 BLOCKS = CONTAINERS | {'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Figure', 'Formula', 'Table', 'L', 'TOC'}
 STANDARD_NAMESPACES = {'http://iso.org/pdf/ssn', 'http://iso.org/pdf2/ssn'}
 LOOSE = 1_000_000  # numbers from here on stand for untagged content, see `stamp`
@@ -342,8 +345,10 @@ def block_kind(block, resources, seen=()):
 class Content:
     """The drawing steps of a page. `loose` holds the kind, first and last step of each untagged piece."""
 
-    def __init__(self, page):
+    def __init__(self, page, bare=False):
+        """With `bare`, numbers in the content don't count, because there are no tags that they could belong to."""
         self.page, self.steps, self.loose, self.marks = page, list(pikepdf.parse_content_stream(page)), [], {}
+        self.changed = False
         resources = page.get('/Resources', Dictionary())
         properties = resources.get('/Properties', Dictionary())
         xobjects = resources.get('/XObject', Dictionary())
@@ -355,6 +360,9 @@ class Content:
                 if isinstance(info, Name):
                     info = properties.get(str(info))
                 mcid = int(info.MCID) if isinstance(info, Dictionary) and '/MCID' in info else None
+                if bare and mcid is not None:
+                    self.steps[i], mcid = ContentStreamInstruction([Name.Span], Operator('BMC')), None
+                    self.changed = True
                 stack.append(mcid is not None or str(step.operands[0]) == '/Artifact')
                 if mcid is not None:
                     self.marks[i] = mcid
@@ -418,10 +426,11 @@ def stamp(source, pages=None):
     Returns the layout of that copy, and the kinds of the pieces per page."""
     kinds, copy = {}, io.BytesIO()
     with pikepdf.open(source) as pdf:
+        bare = not structure(pdf)
         for number, page in enumerate(pdf.pages):
             if pages is not None and number not in pages:
                 continue
-            content = Content(page)
+            content = Content(page, bare)
             if content.loose:
                 kinds[number] = [kind for kind, _, _ in content.loose]
                 content.rewrite(pdf, [(first, last, content_mark(LOOSE + n)) for n, (_, first, last) in enumerate(content.loose)])
@@ -599,6 +608,8 @@ def tagged(elements, place, spoken):
             extra = {'group': numbers.get(group, group), 'inside': inside[id(element)]}
             inside[id(element)] = [*inside[id(element)], i]
             other = '' if element.kind == 'L' else language.guess(text, 3, 2)  # its items are asked one by one
+            # What a person can make of it: `retag` says which choices make sense, `nested` that it is part of a text.
+            extra.update(retag='text' if is_text(element) else 'picture' if picture else '', nested=element.within(TEXTS), canHide=(picture or is_text(element)) and can_hide(element))
             found.append({'id': i, **where, **extra, 'lang': str(element.node.get('/Lang', '')), 'guess': other if other and not spoken.lower().startswith(other) else '', 'kind': element.kind, 'depth': max(covered[id(element)] or 0, 1) - 1,
                           'text': '' if element.kind == 'L' else text[:200], 'alt': description(element.node)[:200] if picture else ''})
     return found
@@ -824,6 +835,34 @@ def undo_list(element):
                 become(part, 'Span' if simple else 'Div' if any(child.kind in BLOCKS for child in part.children) else 'P')
 
 
+def undo_table(table):
+    """Turns a table into ordinary paragraphs, cell by cell. That suits tables that only arrange the page."""
+    retag(table.node, 'Div')
+    for part in table.descend():
+        if part is table or any(up.kind == 'Table' and up is not table for up in ancestors(part, table)):
+            continue
+        if part.kind in ('THead', 'TBody', 'TFoot', 'TR'):
+            retag(part.node, 'Div')
+        elif part.kind == 'Caption':
+            retag(part.node, 'P')
+        elif part.kind in ('TH', 'TD'):
+            simple = part.content and not any(below.kind in BLOCKS for below in part.descend() if below is not part)
+            retag(part.node, 'P' if simple else 'Div')
+            if '/A' in part.node:
+                del part.node['/A']  # says which cells a header belongs to
+
+
+def make_picture(element, layout):
+    """Turns a text into an image, which also needs to say how much room it takes."""
+    retag(element.node, 'Figure')
+    element.kind = 'Figure'
+    page, box, _ = layout.find(element.refs())
+    if box:
+        place = Dictionary(O=Name.Layout, Placement=Name.Block, BBox=Array([round(v, 2) for v in box]))
+        old = element.node.get('/A')
+        element.node.A = place if old is None else Array([*(old if isinstance(old, Array) else [old]), place])
+
+
 def rehome(pdf, element, parent):
     """Gives a tag another parent. Its page may have come from the old one."""
     element.parent = parent
@@ -965,6 +1004,11 @@ def tag_untagged(pdf, source, elements, tags, choices, hide):
     """Tags untagged content or marks it as decoration. Returns how many pieces were tagged and on how many pages content was marked."""
     layout, kinds = stamp(source, set(choices)) if choices else (None, {})
     tagged = decorated = 0
+    if choices and not elements:  # what is left of tags that were deleted would clash with the new ones
+        for page in pdf.pages:
+            content = Content(page, bare=True)
+            if content.changed:
+                content.rewrite(pdf, [])
     if any(kind != 'Artifact' for page in choices.values() for kind, *_ in page) and not elements:
         root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
         root.K = Array([pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, P=root))])
@@ -1101,6 +1145,13 @@ def apply(pdf, source, edits):
             raise RepairError('These corrections don’t belong to this version. Reload the page and try again.')
         return element
 
+    chosen = edits.get('headings', {})
+    pictures = [pick(key, '.*') for key, level in chosen.items() if level == 'Figure']
+    if not all(is_text(element) for element in pictures):
+        raise RepairError('One of the items can’t become an image.')
+    layout = Layout(pdfium.PdfDocument(source)) if pictures else None
+    for element in pictures:
+        make_picture(element, layout)
     hide, described, hidden = {}, 0, []
     for key, edit in edits.get('images', {}).items():
         element = pick(key, 'Figure', 'Formula')
@@ -1122,9 +1173,12 @@ def apply(pdf, source, edits):
         elif '/Lang' in element.node:
             del element.node['/Lang']
     listed, dropped, joined = [], [], {}
-    for key, level in edits.get('headings', {}).items():
+    for key, level in chosen.items():
         element = pick(key, '.*')
-        if not is_text(element):
+        if level == 'Figure':
+            continue
+        picture = element.kind in PICTURES
+        if not is_text(element) and not picture:
             raise RepairError('These corrections don’t belong to this version. Reload the page and try again.')
         if re.fullmatch(r'join:\d+', str(level)):
             joined[int(key)] = int(level[5:])
@@ -1142,14 +1196,24 @@ def apply(pdf, source, edits):
                 hide.setdefault(page, set()).add(mcid)
             dropped.append(element)
         else:
+            if picture and element.within(TEXTS):
+                if level != 'P':
+                    raise RepairError('One of the images is part of a text, so it can only become ordinary text.')
+                level = 'Span'
             retag(element.node, level)
             element.kind = level
+        if picture and level != 'Artifact' and '/Alt' in element.node:
+            del element.node['/Alt']  # a screen reader would read it instead of the text
     for key, mode in edits.get('lists', {}).items():
         if mode != 'paragraphs':
             raise RepairError('Unknown choice for a list.')
         undo_list(pick(key, 'L'))
     for key, mode in edits.get('tables', {}).items():
-        rows = [row for row in table_rows(pick(key, 'Table')) if row]
+        table = pick(key, 'Table')
+        if mode == 'none':
+            undo_table(table)
+            continue
+        rows = [row for row in table_rows(table) if row]
         if isinstance(mode, dict) and isinstance(mode.get('cells'), dict):
             set_cells(rows, mode['cells'])
             continue
@@ -1164,7 +1228,7 @@ def apply(pdf, source, edits):
                     set_scope(cell, 'Row' if c == 0 else 'Column')
 
     choices = read_choices(edits.get('untagged', []), len(pdf.pages))
-    join_texts(pdf, elements, joined, {int(key): level for key, level in edits.get('headings', {}).items()})
+    join_texts(pdf, elements, joined, {int(key): level for key, level in chosen.items()})
     moves = edits.get('moves', [])
     move_tags(pdf, elements, groups, moves, joined)
     tagged, decorated = tag_untagged(pdf, source, elements, tags, choices, hide)
@@ -1179,9 +1243,10 @@ def apply(pdf, source, edits):
         (described, 'image was given a description', 'images were given a description'),
         (len(hidden), 'image was marked as decoration', 'images were marked as decoration'),
         (len(edits.get('langs', {})), 'text had its language changed', 'texts had their language changed'),
-        (len(edits.get('headings', {})), 'heading or paragraph was changed', 'headings or paragraphs were changed'),
+        (len(chosen), 'item got another tag', 'items got another tag'),
         (len(edits.get('lists', {})), 'list was turned into paragraphs', 'lists were turned into paragraphs'),
-        (len(edits.get('tables', {})), 'table had its header cells corrected', 'tables had their header cells corrected'),
+        (sum(mode == 'none' for mode in edits.get('tables', {}).values()), 'table was turned into paragraphs', 'tables were turned into paragraphs'),
+        (sum(mode != 'none' for mode in edits.get('tables', {}).values()), 'table had its header cells corrected', 'tables had their header cells corrected'),
         (len({move[0] for move in moves}), 'item was moved in the reading order', 'items were moved in the reading order'),
         (tagged, 'piece of untagged content was tagged', 'pieces of untagged content were tagged'),
         (decorated, 'page had untagged content marked as decoration', 'pages had untagged content marked as decoration'),

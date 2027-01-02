@@ -18,7 +18,7 @@ function refresh(message = '') {
 function renderRow(scan) {
   const row = el('tr', {},
     el('th', { scope: 'row' }, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name }),
-      scan.originalId ? el('span', { className: 'issue-count', textContent: 'Repaired version, needs review' }) : null),
+      scan.originalId ? el('span', { className: 'issue-count', textContent: 'Changed version' }) : null),
     el('td', {}, formatDate(scan.scannedAt)),
     el('td', {}, resultBadge(scan.passed), scan.passed ? null : el('span', { className: 'issue-count', textContent: plural(scan.failedRules, 'issue', 'issues') })),
     el('td', { textContent: scan.profileLabel }),

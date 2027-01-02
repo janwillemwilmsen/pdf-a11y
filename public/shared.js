@@ -55,53 +55,6 @@ export async function api(path, options) {
 
 const pdfUrl = (id) => `/api/scans/${id}/pdf`;
 
-// Shows the PDF in a modal with the browser's own viewer. Phones often can't show PDFs inside a page, hence the link.
-// For a repaired PDF, buttons switch between the two versions, and the invisible changes are listed.
-export function openPdf(report) {
-  const src = pdfUrl(report.id);
-  let frame = el('iframe', { src, title: `PDF: ${report.name}` });
-  const newTab = el('a', { href: src, target: '_blank', rel: 'noopener', textContent: 'Open in new tab' });
-  let versions = null;
-  if (report.repair && report.original?.hasPdf) {
-    versions = el('div', { className: 'versions' });
-    versions.setAttribute('role', 'group');
-    versions.setAttribute('aria-label', 'Version shown');
-    for (const [label, id] of [['Original', report.original.id], ['Repaired', report.id]]) {
-      const button = el('button', { type: 'button', className: 'quiet', textContent: label });
-      button.setAttribute('aria-pressed', String(id === report.id));
-      button.addEventListener('click', () => {
-        for (const other of versions.children) other.setAttribute('aria-pressed', String(other === button));
-        newTab.href = pdfUrl(id);
-        // A new frame, because changing the address of this one adds a step to the Back button.
-        const next = el('iframe', { src: pdfUrl(id), title: `PDF, ${label.toLowerCase()} version: ${report.name}` });
-        frame.replaceWith(next);
-        frame = next;
-      });
-      versions.append(button);
-    }
-  }
-  const close = el('button', { type: 'button', className: 'quiet', textContent: 'Close' });
-  const dialog = el('dialog', { className: 'viewer' },
-    el('div', { className: 'viewer-head' },
-      el('h2', { id: 'viewer-title', textContent: report.name }),
-      ...(versions ? [versions] : []),
-      newTab,
-      close,
-    ),
-    ...(report.repair ? [el('details', { className: 'viewer-changes' },
-      el('summary', { textContent: 'Changes you can’t see on the pages' }),
-      list(changesOf(report.repair)),
-    )] : []),
-    frame,
-  );
-  dialog.setAttribute('aria-labelledby', 'viewer-title');
-  close.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); }); // the backdrop
-  dialog.addEventListener('close', () => dialog.remove());
-  document.body.append(dialog);
-  dialog.showModal();
-}
-
 const list = (items) => el('ul', {}, ...items.map((item) => el('li', {}, item)));
 
 export function languageName(code) {
@@ -121,7 +74,7 @@ function changesOf({ title, lang, changes }) {
     lang.changed && `Language set to ${languageName(lang.value)}`,
     ...changes,
   ].filter(Boolean);
-  return all.length ? all : ['Nothing could be fixed automatically. Use Review and fix to do it yourself.'];
+  return all.length ? all : ['Nothing yet.'];
 }
 
 // Runs a slow action from a button: one at a time, with progress and errors in `message`.
@@ -139,7 +92,7 @@ export async function runAction(button, message, busy, action) {
   button.removeAttribute('aria-disabled');
 }
 
-// What a person judged in the WCAG checklist of the review screen.
+// What a person judged in the WCAG checklist.
 function renderChecklist({ checklist }, level, criteria = []) {
   const judged = criteria.filter((item) => checklist?.[item.id]?.result);
   if (!judged.length) return '';
@@ -152,56 +105,19 @@ function renderChecklist({ checklist }, level, criteria = []) {
       el('strong', { textContent: `${title} (${key})${{ pass: ': pass', fail: ': fail', na: ': doesn’t apply' }[checklist[key].result] ?? ''}` }), checklist[key].note ? `. ${checklist[key].note}` : ''))) : null);
 }
 
-// What a repair changed, what still needs a person, and a form to correct the guesses.
-function renderRepair(report, level, message, onNew) {
-  const { repair } = report;
-  const { before } = repair;
+// What was changed in this version and the ones before it, and what still needs a person.
+function renderChanges(report, level) {
+  const { before, warnings, sameLook, imagesWithout } = report.repair;
   const heading = (textContent) => el(`h${level + 1}`, { textContent });
-  const review = [...repair.warnings];
-  if (repair.imagesWithout) {
-    review.push(`${plural(repair.imagesWithout, 'image still needs', 'images still need')} a description, or should be marked as decoration.`);
-  }
-  if (report.issues.some((issue) => issue.id === '5-1')) {
-    review.push('The PDF doesn’t claim to be PDF/UA. That is left out on purpose: add it only after a person has checked the file.');
-  }
-  const section = el('section', { className: 'repair' },
-    el(`h${level}`, { textContent: 'Repaired, needs review' }),
-    before.profile === report.profile ? el('p', {},
-      'Failed checks: ', el('strong', { textContent: `${before.failedChecks.toLocaleString('en')} → ${report.failedChecks.toLocaleString('en')}` }),
+  const review = [...warnings];
+  if (imagesWithout) review.push(`${plural(imagesWithout, 'image still needs', 'images still need')} a description, or should be marked as decoration.`);
+  return el('section', { className: 'repair' },
+    el(`h${level}`, { textContent: 'What was changed' }),
+    before.profile === report.profile ? el('p', {}, 'Failed checks: ', el('strong', { textContent: `${before.failedChecks.toLocaleString('en')} → ${report.failedChecks.toLocaleString('en')}` }),
       ` · Issues: ${before.failedRules} → ${report.failedRules}`) : null,
-    el('p', {}, ...(report.original
-      ? ['Made from ', el('a', { href: `/scan?id=${report.original.id}`, textContent: report.original.name }), '.']
-      : ['The original was deleted from the history.']),
-    repair.sameLook ? ' The pages look the same as in the original.' : ''),
-    heading('What was changed'), list(changesOf(repair)),
-    ...(review.length ? [heading('Check this yourself'), list(review)] : []),
-  );
-  if (!report.hasPdf) return section;
-
-  const titleField = el('input', { type: 'text', id: `title-${report.id}`, value: repair.title.value, required: true, maxLength: 500 });
-  const langField = languageSelect(repair.lang.value);
-  langField.id = `lang-${report.id}`;
-  const guessed = [repair.title.suggested && 'title', repair.lang.suggested && 'language'].filter(Boolean);
-  const save = el('button', { type: 'submit', className: 'quiet', textContent: 'Save and scan again' });
-  const form = el('form', { noValidate: true },
-    heading('Title and language'),
-    guessed.length ? el('p', { className: 'muted', textContent: `The ${guessed.join(' and ')} ${guessed.length > 1 ? 'are guesses' : 'is a guess'}. Correct what’s wrong.` }) : null,
-    el('div', { className: 'form-row' },
-      el('div', { className: 'field grow' }, el('label', { htmlFor: titleField.id, textContent: 'Document title' }), titleField),
-      el('div', { className: 'field' }, el('label', { htmlFor: langField.id, textContent: 'Language' }), langField),
-      save,
-    ),
-  );
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    runAction(save, message, 'Saving and scanning…', async () => onNew(await api(`/api/scans/${report.id}/edits`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: titleField.value, lang: langField.value }),
-    })));
-  });
-  section.append(form, message); // next to the button that was used last
-  return section;
+    sameLook ? el('p', { textContent: 'The pages look the same as in the PDF that was uploaded.' }) : null,
+    list(changesOf(report.repair)),
+    ...(review.length ? [heading('Check this yourself'), list(review)] : []));
 }
 
 const STANDARD_NAMES = { ua1: 'PDF/UA-1', ua2: 'PDF/UA-2', wt1a: 'WTPDF 1.0 Accessibility' };
@@ -227,7 +143,7 @@ function betterStandard({ about, profile }) {
 }
 
 // Everything below the file name, for a new scan and for one from the history.
-// `level` is the heading level for the issue groups; `onNew` shows the scan that a repair or re-scan makes.
+// `level` is the heading level for the issue groups; `onNew` shows the scan that scanning again makes.
 export function renderReport(report, level, { config = {}, onNew }) {
   const statusLine = () => {
     const line = el('p', { className: 'action-status' });
@@ -240,7 +156,7 @@ export function renderReport(report, level, { config = {}, onNew }) {
     el('p', { className: 'muted' }, 'Scanned ', formatDate(report.scannedAt),
       ` · ${report.profileLabel} · ${plural(report.passedRules, 'rule', 'rules')} passed · ${formatSize(report.size)}`),
     report.about ? el('p', { className: 'muted', textContent: describePdf(report.about) }) : '',
-    report.editSession && !report.repair ? el('p', { className: 'muted', textContent: 'This version was edited by hand in Darkline.' }) : '',
+    report.made === 'edit' && !report.repair ? el('p', { className: 'muted', textContent: 'This version was edited by hand in Darkline.' }) : '',
     report.sourceUrl ? el('p', { className: 'muted source', textContent: `From ${report.sourceUrl}` }) : '',
   ];
   const download = el('button', { type: 'button', className: 'quiet', textContent: 'Download report (JSON)' });
@@ -253,45 +169,27 @@ export function renderReport(report, level, { config = {}, onNew }) {
   });
   const actions = el('div', { className: 'actions' }, download);
   let rescan = '';
+  const current = report.file?.current === report.id;
   if (report.hasPdf) {
-    const view = el('button', { type: 'button', className: 'quiet', textContent: report.repair ? 'View repaired PDF' : 'View PDF' });
-    view.setAttribute('aria-label', `${view.textContent}: ${report.name}`);
-    view.addEventListener('click', () => openPdf(report));
-    actions.prepend(view);
-    if (report.repair) {
-      if (config.repair) actions.prepend(el('a', { className: 'button', href: `/review?id=${report.id}`, textContent: 'Review and fix' }));
-      view.after(el('a', { href: `${pdfUrl(report.id)}?download`, textContent: 'Download repaired PDF' }));
-    } else if (config.repair) {
-      // A file that passes can still have too little contrast or vague links, so it can be reviewed too.
-      const fix = el('button', { type: 'button', className: 'button', textContent: report.passed ? 'Check WCAG in a copy' : 'Try to repair' });
-      fix.setAttribute('aria-label', `${fix.textContent}: ${report.name}`);
-      fix.addEventListener('click', () => runAction(fix, message,
-        `${report.passed ? 'Making' : 'Repairing'} and scanning a copy. This can take a few minutes. You can leave this page; the result will be in the history.`,
-        async () => {
-          const made = await api(`/api/scans/${report.id}/repair`, { method: 'POST' });
-          if (report.passed) location.href = `/review?id=${made.id}`;
-          else onNew(made);
-        }));
-      actions.prepend(fix);
-    }
-    // Darkline opens the current version of a file, so older ones don't get the link.
-    if (config.darkline && report.file?.current === report.id) {
-      actions.append(el('a', { href: `/edit?file=${report.file.id}`, textContent: 'Edit in Darkline' }));
-    }
-    const standard = el('select', { id: `standard-${report.id}` });
-    standard.append(...Object.entries(config.profiles ?? { [report.profile]: report.profileLabel })
-      .map(([value, textContent]) => el('option', { value, textContent, selected: value === report.profile })));
-    const again = el('button', { type: 'button', className: 'quiet', textContent: 'Scan again' });
-    again.setAttribute('aria-label', `Scan again: ${report.name}`);
-    again.addEventListener('click', () => runAction(again, message, 'Scanning…',
-      async () => onNew(await api(`/api/scans/${report.id}/rescan?profile=${standard.value}`, { method: 'POST' }))));
-    rescan = el('div', { className: 'actions rescan' },
-      el('label', { htmlFor: standard.id, textContent: 'Standard' }), standard, again);
-    const better = report.about && betterStandard(report);
-    if (better) {
-      standard.value = better.best;
-      nodes.push(el('p', { className: 'advice' }, el('strong', { textContent: 'Another standard suits this file better. ' }),
-        `${better.why} It is already chosen below: use Scan again.`));
+    const work = el('a', { className: 'button', href: `/edit?file=${report.file.id}${current ? '' : `&version=${report.id}`}`, textContent: current ? 'Open and fix' : 'Open this older version' });
+    work.setAttribute('aria-label', `${work.textContent}: ${report.name}`);
+    actions.prepend(...(config.darkline === false ? [] : [work]), el('a', { href: `/api/scans/${report.id}/pdf?download`, textContent: 'Download PDF' }));
+    if (current) {
+      const standard = el('select', { id: `standard-${report.id}` });
+      standard.append(...Object.entries(config.profiles ?? { [report.profile]: report.profileLabel })
+        .map(([value, textContent]) => el('option', { value, textContent, selected: value === report.profile })));
+      const again = el('button', { type: 'button', className: 'quiet', textContent: 'Scan again' });
+      again.setAttribute('aria-label', `Scan again: ${report.name}`);
+      again.addEventListener('click', () => runAction(again, message, 'Scanning…',
+        async () => onNew(await api(`/api/scans/${report.id}/rescan?profile=${standard.value}`, { method: 'POST' }))));
+      rescan = el('div', { className: 'actions rescan' },
+        el('label', { htmlFor: standard.id, textContent: 'Standard' }), standard, again);
+      const better = report.about && betterStandard(report);
+      if (better) {
+        standard.value = better.best;
+        nodes.push(el('p', { className: 'advice' }, el('strong', { textContent: 'Another standard suits this file better. ' }),
+          `${better.why} It is already chosen below: use Scan again.`));
+      }
     }
   } else if (report.id) {
     actions.append(el('span', { className: 'muted', textContent: 'The PDF of this scan isn’t stored.' }));
@@ -300,10 +198,10 @@ export function renderReport(report, level, { config = {}, onNew }) {
   const others = report.file?.versions.filter((scan) => scan.id !== report.id) ?? [];
   if (others.length) {
     nodes.push(el('p', { className: 'versions-title' }, el('strong', { textContent: 'Other versions of this file' })), list(others.map((scan) =>
-      el('span', {}, el('a', { href: `/scan?id=${scan.id}`, textContent: scan.name }), ', ', formatDate(scan.scannedAt),
+      el('span', {}, el('a', { href: `/scan?id=${scan.id}` }, formatDate(scan.scannedAt)),
         `, ${plural(scan.failedChecks, 'failed check', 'failed checks')} (${scan.profileLabel})`))));
   }
-  if (report.repair) nodes.push(renderRepair(report, level, statusLine(), onNew));
+  if (report.repair) nodes.push(renderChanges(report, level));
   nodes.push(renderChecklist(report, level, config.criteria));
 
   for (const [label, issues] of Map.groupBy(report.issues, (issue) => issue.categoryLabel)) {

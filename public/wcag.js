@@ -1,9 +1,12 @@
-// The panels of the review screen for what WCAG asks and the automated checks don't cover:
-// contrast, links, language and the checklist. review.js passes in what they share with the other panels.
+// The other checks: what WCAG asks and veraPDF doesn't check. That is the title and language, links, contrast,
+// other languages and the checklist. Made again for every version of the PDF; the choices are in the model.
 import { channels, contrast, formatRatio } from './contrast.js';
 import { api, el, languageName, languageSelect, plural } from './shared.js';
+import { setCurrent } from './tagging.js';
 
-const $ = (id) => document.getElementById(id);
+let counter = 0;
+const newId = () => `check-${++counter}`;
+const paragraph = (className, ...content) => el('p', { className }, ...content);
 
 // ---- Colours ----
 
@@ -46,20 +49,71 @@ export function completeAddress(value) {
   return /^[^\s/:@]+\.[^\s/:@.]{2,}([/?#:]\S*)?$/.test(text) ? `https://${text}` : text;
 }
 
-export function createWcagPanels({ id, edits, set, changed, entry, show, reload, newId, paragraph, openTab, items, scan, criteria, currentPage, facts }) {
-  const say = (text) => { $('message').className = 'action-status'; $('message').textContent = text; };
+const measurements = new Map(); // by version, because measuring is slow
+const keyOfColour = ({ colour, background, large }) => `${colour} ${background} ${large}`;
+
+export function createWcagPanels({ model, show, reload, say, openTab, criteria, currentPage, facts, changed }) {
+  const { items, scan, edits, set } = model;
+  const id = scan.id;
   let measured = null; // contrast and forgotten links; null while the PDF is being measured
   let measureError = '';
   const redraw = new Set(); // panels that wait for the measurement
 
   async function measure() {
+    if (measured) return;
     try {
-      measured = await api(`/api/scans/${id}/measure`);
+      if (!measurements.has(id)) measurements.set(id, api(`/api/scans/${id}/measure`));
+      measured = await measurements.get(id);
     } catch (error) {
+      measurements.delete(id);
       measureError = error.message;
     }
     changed();
     for (const draw of redraw) draw();
+  }
+
+  // One thing to look at. Working in it shows its place on the page.
+  function entry(item, title, ...content) {
+    const go = el('button', { type: 'button', className: 'words', textContent: title });
+    const label = () => go.setAttribute('aria-label', `Show on page ${item.page}: ${title}`);
+    const node = el('li', { className: 'item touched' }, item.page ? go : el('strong', { textContent: title }), ...content);
+    node.showPlace = () => {
+      for (const other of node.parentElement?.children ?? []) setCurrent(other, other === node);
+      label();
+      if (item.page) show(item.page, item.boxes ?? [item.box].filter(Boolean));
+    };
+    label();
+    go.addEventListener('click', node.showPlace);
+    node.addEventListener('focusin', () => { if (!node.hasAttribute('aria-current')) node.showPlace(); });
+    return node;
+  }
+
+  // ---- Title and language ----
+
+  const suggested = (name) => Boolean(scan.repair?.[name].suggested && edits[name] === undefined && scan.repair[name].value === items[name]);
+
+  function detailsPanel() {
+    const title = el('input', { type: 'text', id: newId(), maxLength: 500, value: edits.title ?? items.title });
+    title.addEventListener('input', () => {
+      const text = title.value.trim();
+      edits.title = text && text !== items.title ? text : undefined;
+      changed();
+    });
+    const lang = languageSelect(edits.lang ?? items.lang);
+    lang.id = newId();
+    lang.addEventListener('change', () => { edits.lang = lang.value && lang.value !== items.lang ? lang.value : undefined; changed(); });
+    // A guess stays a guess until a person agrees.
+    const agree = (name, from, control) => {
+      if (!scan.repair?.[name].suggested || scan.repair[name].value !== items[name]) return null;
+      const box = el('input', { type: 'checkbox', id: newId(), checked: edits[name] === items[name] });
+      box.addEventListener('change', () => { if (box.checked) control.value = items[name]; edits[name] = box.checked ? items[name] : undefined; changed(); });
+      control.addEventListener('input', () => { box.checked = false; });
+      return el('div', { className: 'check' }, box, el('label', { htmlFor: box.id, textContent: `Guessed from ${from}. Yes, this is right` }));
+    };
+    return [
+      el('div', { className: 'field' }, el('label', { htmlFor: title.id, textContent: 'Document title' }), title, agree('title', 'the file name', title)),
+      el('div', { className: 'field' }, el('label', { htmlFor: lang.id, textContent: 'Language' }), lang, agree('lang', 'the text', lang)),
+    ];
   }
 
   // Shows `make()` once the PDF has been measured.
@@ -104,35 +158,16 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     return { node, put };
   }
 
-  let stopPicking = () => {};
-
-  // The next click on the page gives its colour.
-  function pickColour(what, put, button) {
-    stopPicking();
-    const picture = $('picture'), frame = $('frame');
-    const click = (event) => {
-      const place = picture.getBoundingClientRect();
-      const canvas = el('canvas', { width: 1, height: 1 });
-      const pen = canvas.getContext('2d');
-      pen.drawImage(picture, -Math.floor((event.clientX - place.left) / place.width * picture.naturalWidth), -Math.floor((event.clientY - place.top) / place.height * picture.naturalHeight));
-      const colour = toHex([...pen.getImageData(0, 0, 1, 1).data].slice(0, 3));
-      put(colour);
-      stopPicking();
-      say(`${what}: ${colour}.`);
-    };
-    const key = (event) => { if (event.key === 'Escape') { stopPicking(); say('Stopped picking a colour.'); } };
-    stopPicking = () => {
-      frame.classList.remove('picking');
-      button.setAttribute('aria-pressed', 'false');
-      frame.removeEventListener('click', click);
-      document.removeEventListener('keydown', key);
-      stopPicking = () => {};
-    };
-    frame.classList.add('picking');
-    button.setAttribute('aria-pressed', 'true');
-    frame.addEventListener('click', click);
-    document.addEventListener('keydown', key);
+  // The next click anywhere on the screen gives its colour. Chrome and Edge can do that; elsewhere the palette often can.
+  async function pickColour(what, put) {
     say('Click on the page to pick the colour, or press Escape to stop.');
+    try {
+      const { sRGBHex } = await new globalThis.EyeDropper().open();
+      put(sRGBHex);
+      say(`${what}: ${sRGBHex}.`);
+    } catch {
+      say('Stopped picking a colour.');
+    }
   }
 
   const calculator = { text: '#767676', background: '#ffffff' };
@@ -152,9 +187,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     };
     const part = (key, label) => {
       const { node, put } = colourField(label, calculator[key], (colour) => { calculator[key] = colour; update(); });
-      const pick = smallButton('Pick from the page', () => (pick.getAttribute('aria-pressed') === 'true' ? stopPicking() : pickColour(label, put, pick)), `Pick from the page: ${label.toLowerCase()}`);
-      pick.setAttribute('aria-pressed', 'false');
-      node.append(pick);
+      if (globalThis.EyeDropper) node.append(smallButton('Pick from the page', () => pickColour(label, put), `Pick from the page: ${label.toLowerCase()}`));
       return node;
     };
     update();
@@ -163,10 +196,10 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
       el('div', { className: 'choice' }, sample, result));
   }
 
-  const openColours = () => (measured?.colours ?? []).filter((group, i) => edits.colours[i] === undefined).length;
+  const openColours = () => (measured?.colours ?? []).filter((group) => edits.colours[keyOfColour(group)] === undefined).length;
 
   // One combination of colours that is used too low somewhere, with all its places.
-  function colourEntry(group, index) {
+  function colourEntry(group) {
     const place = { page: group.places[0].page, boxes: [group.places[0].box] };
     const name = group.colour ? `${group.colour} on ${group.background ?? 'a varying background'}` : 'Text with a pattern or gradient';
     const sample = el('span', { className: 'sample', textContent: 'Sample text' });
@@ -176,25 +209,22 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
       paragraph('', group.ratio ? el('strong', { textContent: `Contrast ${formatRatio(group.ratio)}. ` }) : el('strong', { textContent: 'Judge this yourself. ' }),
         group.ratio ? `${group.large ? 'Large text' : 'This text'} needs ${group.needed} to 1.` : `Parts of the background give too little contrast; it needs ${group.needed} to 1. Try the calculator on the worst part.`),
       group.count > 1 ? el('div', { className: 'choice' }, el('label', { htmlFor: where.id, textContent: plural(group.count, 'place', 'places') }), where) : paragraph('muted', `“${group.places[0].text}”`));
-    const button = node.querySelector('.entry-head button');
     where.addEventListener('change', () => {
       const { page, box } = group.places[where.value];
       Object.assign(place, { page, boxes: [box] });
-      button.textContent = `Show on page ${page}`;
-      button.setAttribute('aria-label', `Show on page ${page}: ${name}`);
-      show(page, [box]);
+      node.showPlace();
     });
     if (!group.colour) return node;
 
     const suggestion = group.background ? nearestPass(group.colour, group.background, group.needed, group.alpha) : null;
-    let chosen = edits.colours[index] ?? suggestion ?? group.colour;
+    let chosen = edits.colours[keyOfColour(group)] ?? suggestion ?? group.colour;
     const verdict = el('p', { className: 'verdict' });
     const use = smallButton('', () => {
-      const undo = edits.colours[index] !== undefined;
-      set('colours', index, undo ? undefined : chosen);
+      const undo = edits.colours[keyOfColour(group)] !== undefined;
+      set('colours', keyOfColour(group), undo ? undefined : chosen);
       update();
       reload();
-      say(undo ? 'The old colour is back.' : 'The page now shows the new colour. It is saved with your other corrections.');
+      say(undo ? 'The old colour is back.' : 'The page now shows the new colour. It is saved when you apply your changes.');
     });
     const update = () => {
       sample.style.color = chosen;
@@ -203,15 +233,15 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
         const value = contrast(mix(group.background, chosen, group.alpha), group.background);
         verdict.textContent = `${formatRatio(value)}: ${value >= group.needed ? 'enough' : 'too low'}`;
       }
-      const active = edits.colours[index] !== undefined;
+      const active = edits.colours[keyOfColour(group)] !== undefined;
       use.textContent = active ? 'Undo the new colour' : 'Use this colour';
       use.setAttribute('aria-label', `${use.textContent}: ${name}`);
     };
     let waiting;
     const { node: field } = colourField('New text colour', chosen, (colour) => {
       chosen = colour;
-      if (edits.colours[index] !== undefined) {
-        set('colours', index, chosen);
+      if (edits.colours[keyOfColour(group)] !== undefined) {
+        set('colours', keyOfColour(group), chosen);
         clearTimeout(waiting);
         waiting = setTimeout(reload, 400);
       }
@@ -231,7 +261,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
         paragraph('', measured.colours.length
           ? `${plural(measured.colours.length, 'combination', 'combinations')} of colours found with too little contrast. A new colour is used in all its places at once.`
           : 'All text has enough contrast.'),
-        el('ul', { className: 'entries' }, ...measured.colours.map(colourEntry)),
+        el('ul', { className: 'items' }, ...measured.colours.map((group) => colourEntry(group))),
         paragraph('muted', 'Text inside pictures isn’t measured, and neither are icons and charts. Logos and decoration don’t need contrast.'),
       ]),
     ];
@@ -242,7 +272,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
   // A small form to look for words on the page that is shown. `onPick` gets the words and their place.
   function wordFinder(wants, action, onPick) {
     const field = el('input', { type: 'text', id: newId(), maxLength: 500 });
-    const list = el('ul', { className: 'entries' });
+    const list = el('ul', { className: 'items' });
     const button = el('button', { type: 'submit', className: 'quiet', textContent: 'Find on this page' });
     const form = el('form', { noValidate: true, className: 'finder' }, el('div', { className: 'form-row' },
       el('div', { className: 'field grow' }, el('label', { htmlFor: field.id, textContent: 'Words as they are on the page' }), field), button));
@@ -270,7 +300,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
   }
 
   const why = (can, wants) => (wants === 'link' && can === 'language' ? 'This is already a link.'
-    : can === 'nothing' && wants === 'link' ? 'This text isn’t tagged. Say what it is under Untagged content, save, and then make the link.'
+    : can === 'nothing' && wants === 'link' ? 'This text isn’t tagged. Say what it is under Content, apply that, and then make the link.'
       : 'These words are stored as one whole with other text, or aren’t tagged. Set the language of the whole text above instead.');
   const keyOf = ({ page, start, count }) => `${page}-${start}-${count}`;
   const bare = ({ page, start, count, text }) => ({ page, start, count, text });
@@ -365,12 +395,12 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     const open = items.links.filter(problemOf);
     const which = el('select', { id: newId() }, el('option', { value: 'open', textContent: `Links that need attention (${open.length})` }), all);
     which.value = open.length ? 'open' : 'all';
-    const list = el('ul', { className: 'entries' });
+    const list = el('ul', { className: 'items' });
     const draw = () => list.replaceChildren(...items.links.map((link, i) => [link, i]).filter(([link]) => which.value === 'all' || open.includes(link)).map(([link, i]) => linkEntry(link, i)));
     which.addEventListener('change', draw);
     draw();
 
-    const made = el('ul', { className: 'entries' });
+    const made = el('ul', { className: 'items' });
     const forgotten = el('div');
     const add = (words) => {
       const link = { ...bare(words), boxes: words.boxes, address: words.address ?? '', to: undefined, description: words.text };
@@ -382,7 +412,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     const refresh = () => {
       made.replaceChildren(...Object.values(edits.newLinks).map((link) => newLinkEntry(link, refresh)));
       const left = forgottenLinks();
-      forgotten.replaceChildren(...(left.length ? [el('h4', { textContent: 'Addresses in the text that aren’t links' }), el('ul', { className: 'entries' }, ...left.map((words) => entry(words, words.text,
+      forgotten.replaceChildren(...(left.length ? [el('h4', { textContent: 'Addresses in the text that aren’t links' }), el('ul', { className: 'items' }, ...left.map((words) => entry(words, words.text,
         words.can === 'all' || words.can === 'link' ? smallButton('Make this a link', () => add(words), `Make this a link: ${words.text}`) : paragraph('muted', why(words.can, 'link')))))] : []));
     };
     refresh();
@@ -408,7 +438,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
   function languagePanel() {
     const texts = items.tagged.filter((item) => item.text);
     const which = el('select', { id: newId() });
-    const list = el('ul', { className: 'entries' });
+    const list = el('ul', { className: 'items' });
     const bulk = el('div', { className: 'choice' });
     const same = () => `Same as the document${documentLanguage() ? ` (${languageName(documentLanguage())})` : ''}`;
     let shown = [];
@@ -454,7 +484,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     totals();
     draw();
 
-    const marked = el('ul', { className: 'entries' });
+    const marked = el('ul', { className: 'items' });
     const refresh = () => marked.replaceChildren(...Object.values(edits.phrases).map((words) => {
       const select = languageSelect(words.lang);
       select.id = newId();
@@ -481,7 +511,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
   // ---- Checklist ----
 
   const RESULTS = [['', 'Not judged yet'], ['pass', 'Pass'], ['fail', 'Fail'], ['na', 'Doesn’t apply']];
-  const answers = structuredClone(scan.checklist ?? {});
+  const answers = scan.checklist ??= {};
   let saving = Promise.resolve(), timer;
   const save = () => {
     clearTimeout(timer);
@@ -499,7 +529,10 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
       total.textContent = `${criteria.length - count('')} of ${criteria.length} judged: ${count('pass')} pass, ${count('fail')} fail, ${plural(count('na'), 'doesn’t', 'don’t')} apply.`;
       changed();
     };
-    const known = { ...facts(), ...(measured && {
+    const known = { ...facts(),
+      '2.4.2': !items.title && !edits.title ? 'There is no title yet.' : suggested('title') ? `The title “${items.title}” was guessed from the file name.` : `The title is “${edits.title ?? items.title}”.`,
+      '3.1.1': !items.lang && !edits.lang ? 'No language is set.' : suggested('lang') ? 'The language was guessed from the text.' : '',
+      ...(measured && {
       '1.4.3': openColours() ? `${plural(openColours(), 'combination', 'combinations')} of colours with too little contrast found.`
         : measured.colours.length ? 'All text with too little contrast has a new colour that isn’t saved yet.' : 'All text that could be measured has enough contrast.',
       '1.4.5': measured.withoutText.length ? `Pages that are only a picture: ${measured.withoutText.slice(0, 20).join(', ')}${measured.withoutText.length > 20 ? ' and more' : ''}. They need text recognition (OCR).` : '',
@@ -516,7 +549,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
       };
       const note = el('textarea', { id: newId(), rows: 1, maxLength: 1000, value: answers[key]?.note ?? '' });
       note.addEventListener('input', () => { put({ note: note.value.trim() }); later(); });
-      return el('li', { className: 'entry' }, el('fieldset', {},
+      return el('li', { className: 'item touched' }, el('fieldset', {},
         el('legend', {}, title, ' ', el('span', { className: 'muted', textContent: `${key}, level ${level}` })),
         paragraph('', question),
         known[key] ? paragraph('advice', known[key]) : null,
@@ -524,29 +557,30 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
           const radio = el('input', { type: 'radio', name: group, id: newId(), value, checked: (answers[key]?.result ?? '') === value });
           radio.addEventListener('change', () => { put({ result: value }); update(); later(); });
           return el('span', {}, radio, el('label', { htmlFor: radio.id, textContent: label }));
-        }), tab ? smallButton(`Open ${tab}`, () => openTab(tab)) : ''),
+        }), tab ? smallButton(`Go to: ${tab}`, () => openTab(tab)) : ''),
         el('label', { htmlFor: note.id, textContent: 'Note (optional)' }), note));
     });
     update();
     return [
       paragraph('', 'Software can’t judge these. The answers are saved straight away with this scan, and new versions take them along, so check them again after big changes.'),
       total,
-      el('ul', { className: 'entries checklist' }, ...rows),
+      el('ul', { className: 'items checklist' }, ...rows),
       paragraph('muted', 'This isn’t all of WCAG, only what usually matters in a PDF. A complete checklist doesn’t prove that a file meets WCAG.'),
     ];
   }
 
   return {
-    contrastPanel, linksPanel, languagePanel, checklistPanel, measure,
-    leave: () => stopPicking(),
-    open: {
-      contrast: openColours,
-      links: () => items.links.filter(problemOf).length + forgottenLinks().length,
-      language: () => items.tagged.filter(openGuess).length,
-      checklist: () => criteria.filter((item) => !answers[item.id]?.result).length,
+    measure,
+    // By the names in PLACES: what to show, and how much still needs attention.
+    panels: {
+      'Title and language': [detailsPanel, () => ['title', 'lang'].filter((name) => suggested(name) || !(edits[name] ?? items[name])).length],
+      Links: [linksPanel, () => items.links.filter(problemOf).length + forgottenLinks().length],
+      Contrast: [contrastPanel, openColours],
+      'Other languages': [languagePanel, () => items.tagged.filter(openGuess).length],
+      Checklist: [checklistPanel, () => criteria.filter((item) => !answers[item.id]?.result).length],
     },
     // New colours as the repair service wants them.
-    colours: () => Object.entries(edits.colours).map(([i, to]) => ({ to, texts: measured.colours[i].texts })),
+    colours: () => (measured?.colours ?? []).flatMap((group) => (edits.colours[keyOfColour(group)] ? [{ to: edits.colours[keyOfColour(group)], texts: group.texts }] : [])),
     // What still stands in the way of saving.
     problem() {
       const wrong = (link) => (link.address !== undefined && addressError(link.address)) || (link.page === 0 || link.to === 0 ? 'Enter a page of this PDF.' : '');
@@ -563,6 +597,7 @@ export function createWcagPanels({ id, edits, set, changed, entry, show, reload,
     },
     // Saves the last answers of the checklist, so that a new version gets them too.
     async finish() {
+      if (Object.keys(edits.colours).length) await measure();
       if (timer) save();
       await saving;
     },

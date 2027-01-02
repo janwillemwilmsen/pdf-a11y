@@ -4,6 +4,8 @@
 const id = new URLSearchParams(location.search).get('file');
 // All saves of one visit together make one version. The page around Darkline keeps the visit when it opens the file again.
 const session = new URLSearchParams(location.search).get('session') ?? crypto.randomUUID();
+// An older version of the file, or nothing for the current one.
+const wanted = new URLSearchParams(location.search).get('version');
 const version = document.querySelector('meta[name="build-version"]')?.content ?? '';
 const launched = [];
 let listener = null, dirty = false, saving = 0, file = null, base = null;
@@ -21,7 +23,7 @@ async function request(path, options) {
 async function open() {
   try {
     file = await (await request(`/api/files/${encodeURIComponent(id)}`)).json();
-    base = file.scanId;
+    base = wanted ?? file.scanId;
     const pdf = await (await request(`/api/scans/${base}/pdf`)).arrayBuffer();
     launched.push([file.name, new Uint8Array(pdf)]);
     listener?.();
@@ -122,7 +124,7 @@ layer.addEventListener('wheel', (event) => {
   event.preventDefault();
   document.querySelector('canvas').dispatchEvent(new WheelEvent('wheel', event));
 }, { passive: false });
-const sheets = new Map(); // 'mark' and 'names'
+const sheets = new Map(); // 'preview', 'mark' and 'names'
 const px = (node, values) => { for (const [key, value] of Object.entries(values)) node.style[key] = `${value}px`; };
 
 function follow() {
@@ -144,7 +146,8 @@ function setSheet(name, page, nodes) {
   const node = document.createElement('div');
   node.style.position = 'absolute';
   node.append(...nodes);
-  layer.append(node);
+  if (name === 'preview') layer.prepend(node); // under the frames and names
+  else layer.append(node);
   sheets.set(name, { page, node });
   if (!layer.isConnected) {
     document.body.append(layer);
@@ -159,16 +162,26 @@ function frame([x, y, width, height], style) {
   Object.assign(node.style, { left: percent(x + width / 2), top: percent(y + height / 2), width: `calc(${percent(width)} + 8px)`, height: `calc(${percent(height)} + 8px)`, transform: 'translate(-50%, -50%)' });
   return node;
 }
-const setMark = (page, box) => setSheet('mark', page, box ? [frame(box, 'min-width:28px;min-height:28px;border:3px solid #d6006c;box-shadow:0 0 0 1px #fff;')] : []);
+const setMark = (page, boxes = []) => setSheet('mark', page, boxes.map((box) => frame(box, 'min-width:28px;min-height:28px;border:3px solid #d6006c;box-shadow:0 0 0 1px #fff;')));
 
-const COLOURS = { tagged: '#1f4fbf', loose: '#a3271f', changed: '#17663a' };
+// A picture of the page with new colours, over the page itself.
+function setPreview(page, picture) {
+  const image = new Image();
+  image.src = picture ?? '';
+  image.style.cssText = 'display:block;width:100%;height:100%;';
+  setSheet('preview', page, picture ? [image] : []);
+}
+
+// Only what veraPDF reports is red. Ordinary tags are grey, untagged content is brown, and choices not applied yet are green.
+const COLOURS = { tagged: '#4a5568', loose: '#854d00', changed: '#17663a', issue: '#b3261e' };
 function setNames(page, names) {
-  setSheet('names', page, names.flatMap(({ key, name, box, state, wide }) => {
+  setSheet('names', page, names.flatMap(({ key, name, box, state, right, shift = 0 }) => {
     const badge = document.createElement('button');
-    Object.assign(badge, { type: 'button', tabIndex: -1, textContent: name, title: 'Choose this' });
-    badge.style.cssText = `position:absolute;box-sizing:border-box;width:38px;height:20px;padding:0;overflow:hidden;font:600 11px/18px system-ui,sans-serif;color:#fff;background:${COLOURS[state]};border:1px solid #fff;border-radius:4px;cursor:pointer;pointer-events:auto;`;
+    Object.assign(badge, { type: 'button', tabIndex: -1, textContent: name, title: state === 'issue' ? 'Show this issue' : 'Choose this' });
+    const width = 12 + 7 * name.length;
+    badge.style.cssText = `position:absolute;box-sizing:border-box;width:${width}px;height:20px;padding:0;overflow:hidden;font:600 11px/18px system-ui,sans-serif;color:#fff;background:${COLOURS[state]};border:1px solid #fff;border-radius:4px;cursor:pointer;pointer-events:auto;`;
     // Tags get their name on the left, and untagged content on the right, so that they don't cover each other.
-    Object.assign(badge.style, { top: percent(box[1]), left: key.startsWith('loose') ? `min(calc(100% - 38px), calc(${percent(box[0] + box[2])} + 5px))` : `max(0px, calc(${percent(box[0])} - ${wide ? 84 : 43}px))` });
+    Object.assign(badge.style, { top: percent(box[1]), left: right ? `min(calc(100% - ${width}px), calc(${percent(box[0] + box[2])} + 5px))` : `max(0px, calc(${percent(box[0])} - ${width + 5 + shift}px))` });
     badge.addEventListener('click', () => tell('picked', { key }));
     return [frame(box, `border:1px ${state === 'loose' ? 'dashed' : 'solid'} ${COLOURS[state]};`), badge];
   }));
@@ -192,7 +205,10 @@ function reportPage() {
 }
 
 let turn = 0;
-async function show(page, box) {
+async function show(page, boxes) {
+  const edges = (boxes ?? []).map(([x, y, width, height]) => [x, y, x + width, y + height]);
+  const [left, top, right, bottom] = [0, 1, 2, 3].map((i) => Math[i < 2 ? 'min' : 'max'](...edges.map((edge) => edge[i])));
+  const box = edges.length ? [left, top, right - left, bottom - top] : null; // around all of them
   const mine = ++turn;
   setMark();
   moving = true;
@@ -200,7 +216,7 @@ async function show(page, box) {
   if (mine !== turn) return;
   moving = false;
   told = mainPage();
-  if (found && box) setMark(page, box);
+  if (found && box) setMark(page, boxes);
   tell('shown', { page, found });
 }
 
@@ -237,7 +253,8 @@ function pressSave() {
 
 addEventListener('message', ({ origin, source, data }) => {
   if (origin !== location.origin || source !== parent || source === window) return;
-  if (data?.darkline === 'show') show(data.page, data.box);
+  if (data?.darkline === 'show') show(data.page, data.boxes);
+  if (data?.darkline === 'preview') setPreview(data.page, data.picture);
   if (data?.darkline === 'names') setNames(data.page, data.names);
   if (data?.darkline === 'save') pressSave();
 });
@@ -251,7 +268,7 @@ globalThis.__readerPwa = {
   setDirty(value) {
     if (dirty === Boolean(value)) return;
     dirty = Boolean(value);
-    if (dirty) { setMark(); setNames(1, []); } // things may have moved
+    if (dirty) { setMark(); setPreview(); setNames(1, []); } // things may have moved
     tell('dirty', { dirty });
   },
   takeLaunched: () => launched.splice(0),

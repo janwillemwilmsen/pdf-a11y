@@ -1,7 +1,7 @@
 import { api, el, plural } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
-const REPAIR = { true: 'Try to repair can often fix this.', untagged: 'Try to repair can often fix this in PDFs without tags.' };
+const REPAIR = { true: 'Fix automatically can often fix this.', untagged: 'Fix automatically can often fix this in PDFs without tags.' };
 
 try {
   const guide = await api('/api/guide');

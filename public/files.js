@@ -1,5 +1,5 @@
-// The explorer: folders with PDFs. A file opens its newest version; repairing and scanning again add versions to it.
-import { api, el, formatDate, formatSize, openPdf, plural, resultBadge, runAction } from './shared.js';
+// The explorer: folders with PDFs. A file opens in the workspace (edit.js), where every change adds a version to it.
+import { api, el, formatDate, formatSize, plural, resultBadge, runAction } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -77,7 +77,7 @@ function renderRow(item) {
     renderSelection();
   });
   const isFolder = item.kind === 'folders';
-  // A file opens in Darkline, and its result has a link of its own.
+  // Without its PDF or Darkline, a file only has a report.
   const inDarkline = !isFolder && config.darkline && item.hasPdf;
   const result = `/scan?id=${item.scanId}`;
   const link = el('a', { href: isFolder ? folderUrl(item.id) : inDarkline ? `/edit?file=${item.id}` : result, textContent: item.name, className: isFolder ? 'folder' : 'file' });
@@ -89,24 +89,13 @@ function renderRow(item) {
   );
   if (isFolder) {
     const inside = [item.folders && plural(item.folders, 'folder', 'folders'), item.files && plural(item.files, 'file', 'files')].filter(Boolean).join(', ');
-    row.append(el('td', { colSpan: 4, className: 'muted', textContent: inside || 'Empty' }));
+    row.append(el('td', { colSpan: 3, className: 'muted', textContent: inside || 'Empty' }));
     droppable(row, item.id);
   } else {
-    const next = el('td');
-    if (config.repair && item.hasPdf) {
-      if (item.repaired) next.append(labelled(el('a', { href: `/review?id=${item.scanId}`, textContent: 'Review and fix' }), item));
-      else {
-        const button = labelled(el('button', { type: 'button', className: 'quiet', textContent: item.passed ? 'Check WCAG' : 'Repair' }), item);
-        button.addEventListener('click', () => repair(button, item));
-        next.append(button);
-      }
-    }
     row.append(
-      el('td', {}, inDarkline ? el('a', { href: result, className: 'result-link', ariaLabel: `${item.passed ? 'Passed' : 'Issues found'}, result of ${item.name}` }, resultBadge(item.passed)) : resultBadge(item.passed), el('span', { className: 'issue-count', textContent: [
-        item.passed ? '' : plural(item.failedRules, 'issue', 'issues'), item.repaired ? 'repaired' : ''].filter(Boolean).join(', ') })),
+      el('td', {}, resultBadge(item.passed), el('span', { className: 'issue-count', textContent: item.passed ? '' : plural(item.failedRules, 'issue', 'issues') })),
       el('td', {}, formatDate(item.scannedAt), el('span', { className: 'issue-count', textContent: item.scans > 1 ? `${item.scans} versions` : '' })),
       el('td', { className: 'size', textContent: formatSize(item.size) }),
-      next,
     );
   }
   row.addEventListener('dragstart', (event) => {
@@ -117,11 +106,6 @@ function renderRow(item) {
   });
   row.addEventListener('dragend', () => { dragged = null; });
   return row;
-}
-
-function labelled(node, item) {
-  node.setAttribute('aria-label', `${node.textContent}: ${item.name}`);
-  return node;
 }
 
 function renderSelection() {
@@ -142,10 +126,9 @@ function renderSelection() {
   $('selection').replaceChildren(
     el('strong', { textContent: single ? one.name : `${list.length} selected` }),
     ...[
-      single && stored && button('View PDF', (node) => act(node, 'Opening…', async () => { openPdf(await api(`/api/scans/${one.scanId}`)); say(); })),
+      single && stored && config.darkline && el('a', { href: `/edit?file=${one.id}`, textContent: 'Open and fix' }),
       single && stored && el('a', { href: `/api/scans/${one.scanId}/pdf?download`, textContent: 'Download' }),
-      single && el('a', { href: `/scan?id=${one.scanId}`, textContent: 'Result' }),
-      single && stored && config.darkline && el('a', { href: `/edit?file=${one.id}`, textContent: 'Edit in Darkline' }),
+      single && el('a', { href: `/scan?id=${one.scanId}`, textContent: 'Report' }),
       single && button('Rename', () => rename(one)),
       button('Move', () => move(list)),
       stored && button('Scan again', (node) => rescan(node, files)),
@@ -190,15 +173,6 @@ function rescan(button, files) {
     await load(wrong.length ? '' : 'Scanned again.');
     problems(wrong);
     $('title').focus();
-  });
-}
-
-function repair(button, item) {
-  return act(button, `${item.passed ? 'Making a copy of' : 'Repairing'} and scanning ${item.name}. This can take a few minutes. You can leave this page.`, async () => {
-    const made = await api(`/api/scans/${item.scanId}/repair`, { method: 'POST' });
-    if (item.passed) { location.href = `/review?id=${made.id}`; return; }
-    await load(`${item.name} is repaired: ${item.failedRules} → ${plural(made.failedRules, 'issue', 'issues')}. Review what’s left.`);
-    focusItem(keyOf(item));
   });
 }
 

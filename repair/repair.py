@@ -75,21 +75,37 @@ def title_from(name):
     return re.sub(r'[\s_-]+', ' ', re.sub(r'\.pdf$', '', name, flags=re.I)).strip()
 
 
-def set_title_and_language(pdf, doc, options):
+def refuse_protected(source):
+    """Refuses protected files, and tells whether this one is signed."""
+    try:
+        with pikepdf.open(source) as pdf:
+            if pdf.is_encrypted:
+                raise RepairError('This PDF is protected. Remove the password or restrictions first, then upload it again.')
+            form = pdf.Root.get('/AcroForm')
+            return bool('/Perms' in pdf.Root or (isinstance(form, Dictionary) and int(form.get('/SigFlags', 0)) & 1))
+    except pikepdf.PasswordError:
+        raise RepairError('This PDF is protected with a password. Remove it first, then upload the PDF again.')
+
+
+SIGNED = 'The original has a digital signature, which isn’t valid anymore after changes.'
+
+
+def set_title_and_language(pdf, doc, options, guess=True):
+    """`guess` fills in what is missing. Without it, only what a person chose is changed."""
     with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
         old = str(meta.get('dc:title') or '').strip()
         found = old or str(pdf.docinfo.get('/Title', '')).strip()
-        title = options.get('title') or found or title_from(options.get('name', '')) or 'Untitled'
-        if title != old:
+        title = options.get('title') or found or (title_from(options.get('name', '')) or 'Untitled' if guess else '')
+        if title != old and (guess or options.get('title')):
             meta['dc:title'] = title
     if options.get('title'):
         pdf.docinfo['/Title'] = String(title)
     found_lang = str(pdf.Root.get('/Lang', '')).strip()
-    lang = options.get('lang') or found_lang or guess_language(doc)
+    lang = options.get('lang') or found_lang or (guess_language(doc) if guess else '')
     if lang and lang != found_lang:
         pdf.Root.Lang = String(lang)
     return (
-        {'value': title, 'suggested': not (found or options.get('title')), 'changed': title != old},
+        {'value': title, 'suggested': guess and not (found or options.get('title')), 'changed': title != old and (guess or bool(options.get('title')))},
         {'value': lang, 'suggested': bool(lang) and not (found_lang or options.get('lang')), 'changed': bool(lang) and lang != found_lang},
     )
 
@@ -156,15 +172,9 @@ def compare(source, target, warnings, pages=None):
 
 def repair(source, target, options):
     changes, warnings = [], []
-    try:
-        with pikepdf.open(source) as pdf:
-            if pdf.is_encrypted:
-                raise RepairError('This PDF is protected. Remove the password or restrictions first, then upload it again.')
-            tagged = has_tags(pdf)
-            form = pdf.Root.get('/AcroForm')
-            signed = '/Perms' in pdf.Root or (isinstance(form, Dictionary) and int(form.get('/SigFlags', 0)) & 1)
-    except pikepdf.PasswordError:
-        raise RepairError('This PDF is protected with a password. Remove it first, then upload the PDF again.')
+    signed = refuse_protected(source)
+    with pikepdf.open(source) as pdf:
+        tagged = has_tags(pdf)
 
     doc = pdfium.PdfDocument(source)
     method = 'fix'
@@ -231,13 +241,13 @@ def repair(source, target, options):
 
     same_look = compare(source, target, warnings)
     if signed:
-        warnings.insert(0, 'The original has a digital signature, which isn’t valid for the repaired version.')
+        warnings.insert(0, SIGNED)
     return {'method': method, 'title': title, 'lang': lang, 'changes': changes, 'warnings': warnings,
             'imagesWithout': images, 'outlineMade': outline, 'sameLook': same_look}
 
 
 def edit(source, target, options):
-    warnings, changes = [], []
+    warnings, changes = [SIGNED] if refuse_protected(source) else [], []
     recoloured = options.get('colours')
     if recoloured:
         copy = target.with_name('recoloured.pdf')
@@ -246,7 +256,7 @@ def edit(source, target, options):
         source = copy  # only the colours are different, so everything a person pointed at is still where it was
     doc = pdfium.PdfDocument(source)
     with pikepdf.open(source) as pdf:
-        title, lang = set_title_and_language(pdf, doc, options)
+        title, lang = set_title_and_language(pdf, doc, options, guess=False)
         corrected, rewritten = review.apply(pdf, source, options)
         links = phrases.correct_links(pdf, options.get('links', {}))
         images = review.images_without_description(structure(pdf))
@@ -260,6 +270,7 @@ def edit(source, target, options):
 
 
 def inspect(source):
+    refuse_protected(source)
     return {**review.inspect(source), 'links': phrases.listed(source)}
 
 

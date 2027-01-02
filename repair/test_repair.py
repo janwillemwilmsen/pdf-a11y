@@ -79,6 +79,14 @@ class RepairTest(unittest.TestCase):
             self.assertEqual((meta['dc:title'], str(out.docinfo.Title), str(out.Root.Lang)), ('Één titel', 'Één titel', 'nl'))
             self.assertFalse(repair.has_tags(out))
 
+    def test_corrections_guess_nothing(self):
+        pdf, path = make(self.source)
+        pdf.save(path)
+        result = repair.edit(self.source, self.target, {})
+        self.assertEqual((result['title'], result['lang']), ({'value': '', 'suggested': False, 'changed': False}, {'value': '', 'suggested': False, 'changed': False}))
+        with pikepdf.open(self.target) as out, out.open_metadata() as meta:
+            self.assertEqual((meta.get('dc:title'), '/Lang' in out.Root), (None, False))
+
     def test_scan_without_text(self):
         pdf, path = make(self.source, text='')
         pdf.save(path)
@@ -96,8 +104,9 @@ class RepairTest(unittest.TestCase):
         for user in ('secret', ''):
             pdf, path = make(self.source)
             pdf.save(path, encryption=pikepdf.Encryption(owner='owner', user=user))
-            with self.assertRaisesRegex(repair.RepairError, 'protected'):
-                self.run_repair(name='x.pdf')
+            for action in (lambda: self.run_repair(name='x.pdf'), lambda: repair.inspect(self.source), lambda: repair.edit(self.source, self.target, {})):
+                with self.assertRaisesRegex(repair.RepairError, 'protected'):
+                    action()
 
     def test_second_repair_finds_nothing(self):
         pdf, path = make(self.source)
@@ -203,6 +212,24 @@ class ReviewTest(unittest.TestCase):
         with pikepdf.open(self.target) as pdf, pdf.open_outline() as outline:
             self.assertEqual([(i.title, [c.title for c in i.children]) for i in outline.root], [('Title here', ['Some text'])])
             self.assertIsNone(pdf.Root.StructTreeRoot.ParentTree.Nums[1][2])
+
+    def test_text_and_images_change_places(self):
+        heading, paragraph = (b['id'] for b in self.seen['blocks'])
+        image = self.seen['images'][0]['id']
+        self.assertEqual([t['retag'] for t in self.seen['tagged']][:4], ['text', 'text', 'picture', ''])
+        _, after = self.edit(headings={str(paragraph): 'Figure', str(image): 'H3'}, images={str(paragraph): {'alt': 'Words in a picture'}})
+        self.assertEqual([(t['kind'], t['alt']) for t in after['tagged']][:3], [('H2', ''), ('Figure', 'Words in a picture'), ('H3', '')])
+        with pikepdf.open(self.target) as pdf:
+            self.assertEqual(len(next(e for e in review.structure(pdf) if e.kind == 'Figure').node.A.BBox), 4)
+        with self.assertRaises(repair.RepairError):
+            self.edit(headings={str(self.seen['tables'][0]['id']): 'Figure'})
+
+    def test_table_becomes_paragraphs(self):
+        result, after = self.edit(tables={str(self.seen['tables'][0]['id']): 'none'})
+        self.assertEqual(after['tables'], [])
+        self.assertEqual([b['text'] for b in after['blocks']], ['Title here', 'Some text', 'Name', 'Age', 'Ann', '41'])
+        self.assertIn('1 table was turned into paragraphs', result['changes'])
+        self.assertTrue(result['sameLook'])
 
     def test_description_is_saved(self):
         result, after = self.edit(images={str(self.seen['images'][0]['id']): {'alt': ' Een rood vlak '}})
@@ -459,6 +486,19 @@ class ReviewTest(unittest.TestCase):
         page.obj.Contents = pdf.make_stream(content.encode())
         pdf.save(self.source)
         return review.inspect(self.source)['untagged'][0]
+
+    def test_content_of_deleted_tags_can_be_tagged(self):
+        with pikepdf.open(self.source, allow_overwriting_input=True) as pdf:
+            del pdf.Root.StructTreeRoot
+            pdf.save(self.source)
+        seen = repair.inspect(self.source)
+        self.assertFalse(seen['hasTags'])
+        parts = seen['untagged'][0]['parts']
+        title = next(i for i, part in enumerate(parts) if part['text'].startswith('Title here'))
+        result, after = self.edit(untagged=[{'page': 1, 'parts': [title], 'as': 'H1'}])
+        self.assertEqual([(b['level'], b['text'][:10]) for b in after['blocks']], [('H1', 'Title here')])
+        self.assertEqual(len(after['untagged'][0]['parts']), len(parts) - 1)
+        self.assertTrue(result['sameLook'])
 
     def test_text_is_grouped_and_becomes_one_list(self):
         page = self.loose_page('BT /F1 12 Tf 40 700 Td (First ) Tj 30 0 Td (line) Tj -30 -14 Td (second line) Tj 0 -40 Td (- one) Tj 0 -14 Td (- two) Tj 0 -14 Td (  ) Tj ET')

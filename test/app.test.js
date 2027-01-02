@@ -123,7 +123,7 @@ test('login protects everything except the home page, help and the health check'
   const role = async (headers) => (await (await get('/api/session', headers)).json()).role;
 
   for (const path of ['/', '/help', '/home.js', '/style.css', '/api/guide', '/api/health']) assert.equal((await get(path)).status, 200, path);
-  for (const path of ['/app.js', '/review.js', '/api/config', '/api/scans', '/admin/api/scans']) assert.equal((await get(path)).status, 401, path);
+  for (const path of ['/app.js', '/edit.js', '/api/config', '/api/scans', '/admin/api/scans']) assert.equal((await get(path)).status, 401, path);
   for (const [path, next] of [['/check', '%2Fcheck'], ['/history', '%2Fhistory'], ['/scan?id=1', '%2Fscan%3Fid%3D1'], ['/admin', '%2Fadmin']]) {
     const res = await get(path);
     assert.deepEqual([res.status, res.headers.get('location')], [302, `/?next=${next}#login`]);
@@ -306,8 +306,6 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
 
   assert.equal((await call(`${at}/repair`, { method: 'POST' }, 'u:wrong')).status, 401);
   assert.equal((await call(`${at}/repair`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
-  assert.equal((await post(`${at}/edits`, { title: 'x', lang: 'nl' })).status, 409);
-  assert.equal((await call(`${at}/review`)).status, 409);
   answer = { error: 'This PDF is protected.' };
   const refused = await post(`${at}/repair`);
   assert.deepEqual([refused.status, await refused.json()], [422, answer]);
@@ -316,7 +314,7 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   answer = { method: 'fix', title: { value: 'Verslag é', suggested: true, changed: true }, lang: { value: 'nl', suggested: true, changed: true }, changes: ['A'], warnings: ['B'], imagesWithout: 3, outlineMade: true, sameLook: true };
   const repaired = await (await post(`${at}/repair`)).json();
   assert.deepEqual(seen, { action: '/repair', options: { name: 'Verslag é.pdf' }, pdf: '%PDF-original' });
-  assert.equal(repaired.name, 'Verslag é-repaired.pdf');
+  assert.equal(repaired.name, 'Verslag é.pdf');
   assert.deepEqual(repaired.original, { id: original.id, name: 'Verslag é.pdf', hasPdf: true });
   assert.deepEqual(repaired.repair.before, { profile: 'ua1', failedRules: original.failedRules, failedChecks: 2 });
   const download = await call(`/api/scans/${repaired.id}/pdf?download`);
@@ -324,7 +322,9 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.equal(await download.text(), '%PDF-1.7\nfixed');
   assert.equal(await (await call(`${at}/pdf`)).text(), '%PDF-original');
   assert.deepEqual((await (await call(at)).json()).file.versions.map((v) => v.id), [repaired.id, at.split('/')[3]]);
-  assert.equal((await post(`/api/scans/${repaired.id}/repair`)).status, 409);
+  assert.deepEqual((await (await call(at)).json()).file.versions.map((v) => v.made), ['auto', null]);
+  const old = await call(`/review?id=${original.id}`, { redirect: 'manual' });
+  assert.equal(old.headers.get('location'), `/edit?file=${original.file.id}`);
 
   const review = await (await call(`/api/scans/${repaired.id}/review`)).json();
   assert.deepEqual([seen.action, seen.pdf, review.scan.id, review.items.changes], ['/inspect', '%PDF-1.7\nfixed', repaired.id, ['A']]);
@@ -343,15 +343,13 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.deepEqual([seen.action, seen.options], ['/find', { page: 1, text: 'x' }]);
   for (const bad of [{ page: 1, text: ' ' }, { page: '1', text: 'x' }, undefined]) assert.equal((await post(`${page}/find`, bad)).status, 400);
   assert.deepEqual((await (await call(`${page}/measure`)).json()).found, answer.found);
-  assert.equal((await call(`${at}/measure`)).status, 409);
   const put = (path, body) => call(path, { method: 'PUT', body: JSON.stringify(body) });
   const checklist = { '1.4.1': { result: 'fail', note: 'Rood' } };
   assert.deepEqual(await (await put(`${page}/checklist`, { ...checklist, '1.1.1': { result: 'x', note: ' ' }, '9.9.9': { result: 'pass' } })).json(), { checklist });
   assert.equal((await put(`${page}/checklist`, ['x'])).status, 400);
-  assert.equal((await put(`${at}/checklist`, checklist)).status, 409);
 
   const details = `/api/scans/${repaired.id}/edits`;
-  for (const bad of [{ title: ' ', lang: 'nl' }, { title: 'x', lang: '' }, { title: 'x', lang: 'nl"' }, {}]) assert.equal((await post(details, bad)).status, 400);
+  for (const bad of [{ title: ' ', lang: 'nl' }, { title: 'x', lang: '' }, { title: 'x', lang: 'nl"' }, { title: 5 }, null]) assert.equal((await post(details, bad)).status, 400);
   answer = { ...answer, title: { value: 'Beter', suggested: false, changed: true }, lang: { value: 'nl', suggested: false, changed: false }, changes: ['C'], warnings: ['D'], imagesWithout: 0, outlineMade: false, sameLook: false };
   const images = { 4: { alt: 'Regel 1\nRegel 2' } };
   const corrected = await (await post(details, { title: ' Beter ', lang: 'nl', images, outline: true, other: 'x' })).json();
@@ -361,6 +359,14 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.deepEqual([corrected.checklist, original.checklist], [checklist, {}]); // new versions take it along
   assert.deepEqual(corrected.repair.lang, { value: 'nl', suggested: false, changed: true });
   assert.deepEqual([corrected.repair.changes, corrected.repair.warnings, corrected.original.id], [['A', 'C'], ['D', 'B'], original.id]);
+
+  // A PDF can be corrected without the automatic fixes, and an older version can come back.
+  const direct = await (await post(`${at}/edits`, { headings: { 1: 'H2' } })).json();
+  assert.deepEqual([seen.pdf, seen.options, direct.repair.changes, direct.original.id], ['%PDF-original', { headings: { 1: 'H2' } }, ['C'], original.id]);
+  assert.equal((await post(`${at}/rescan`)).status, 409); // not the current version
+  const back = await (await post(`${at}/restore`)).json();
+  assert.deepEqual([back.file.current, back.repair, back.failedChecks, await (await call(`/api/scans/${back.id}/pdf`)).text()], [back.id, undefined, original.failedChecks, '%PDF-original']);
+  for (const scan of [direct, back]) store.remove(scan.id);
 
   // Corrections next to Darkline: those of one visit replace each other.
   const session = randomUUID();
@@ -376,16 +382,20 @@ test('a PDF can be repaired, corrected and scanned again, and the original stays
   assert.equal(again.profile, 'ua2');
   assert.deepEqual(again.checklist, checklist);
   assert.deepEqual(again.repair, corrected.repair);
-  assert.equal((await post(`${at}/rescan?profile=x`)).status, 400);
-  assert.equal((await (await post(`${at}/rescan`)).json()).profile, 'ua1');
+  assert.equal((await post(`/api/scans/${again.id}/rescan?profile=x`)).status, 400);
+  assert.equal((await (await post(`/api/scans/${again.id}/rescan`)).json()).profile, 'ua2');
   store.remove(original.id);
   assert.equal((await (await call(`/api/scans/${again.id}`)).json()).original, null);
   assert.equal((await post(`${at}/repair`)).status, 404);
 });
 
-test('the checklist names existing panels, and colours and links are judged by the WCAG rules', async () => {
-  const review = readFileSync(new URL('../public/review.js', import.meta.url), 'utf8');
-  for (const { tab } of CRITERIA) assert.ok(!tab || review.includes(`['${tab}', `), tab);
+test('the checklist and the issues lead to existing places, and colours and links are judged by the WCAG rules', async () => {
+  const { PLACES, solvedIn } = await import('../public/tagging.js');
+  const places = Object.values(PLACES).flat();
+  for (const { tab } of CRITERIA) assert.ok(!tab || places.includes(tab), tab);
+  const where = (id, profile = 'ua1') => solvedIn({ id }, profile);
+  assert.deepEqual(['7.1-3', '7.3-1', '7.4.2-1', '7.5-1', '7.1-9', '7.18.5-2', '7.21.4.1-1', '5-1'].map((id) => where(id)), ['This page', 'Images', 'Headings', 'Tables', 'Title and language', 'Links', undefined, undefined]);
+  assert.deepEqual(['8.2.5.26-5', '8.2.5.28.2-1', '5-1'].map((id) => where(id, 'ua2')), ['Tables', 'Images', undefined]);
   const { nearestPass, linkProblem, completeAddress } = await import('../public/wcag.js');
   const { contrast } = await import('../public/contrast.js');
   assert.equal(contrast('#000000', '#ffffff'), 21);
@@ -489,12 +499,14 @@ test('the places of an issue are looked up in the PDF', async (t) => {
     const base = await listen(server);
     const scan = await (await fetch(`${base}/api/validate`, { method: 'POST', body: '%PDF-1', headers: { 'X-File-Name': 'a.pdf' } })).json();
     const [issue] = scan.issues;
-    const { places } = await (await fetch(`${base}/api/scans/${scan.id}/places?issue=${issue.id}`)).json();
+    const answer = (await (await fetch(`${base}/api/scans/${scan.id}/places`)).json()).places;
+    const places = answer[issue.id];
+    assert.deepEqual(Object.keys(answer), scan.issues.map((one) => one.id));
     if (server === app) {
-      assert.deepEqual(places, [{ page: 2, box: [0, 0, 1, 1] }]);
-      assert.deepEqual(asked.at(-1), ['/locate', { routes: issue.locations.slice(0, 50).map((l) => l.context) }]);
+      assert.deepEqual(places[0], { page: 2, box: [0, 0, 1, 1] });
+      assert.equal(places.length, issue.locations.length);
+      assert.deepEqual(asked.at(-1), ['/locate', { routes: scan.issues.flatMap((one) => one.locations.slice(0, 50).map((l) => l.context)) }]);
     } else assert.equal(places.length, Math.min(50, issue.locations.length));
-    assert.equal((await fetch(`${base}/api/scans/${scan.id}/places?issue=x`)).status, 404);
   }
 });
 
@@ -513,8 +525,9 @@ test('scans from before the explorer become files with versions', async () => {
   db.close();
   const again = createStore(dir);
   const { files } = again.files.list(null);
-  assert.deepEqual(files.map((f) => [f.name, f.scans, f.repaired]).sort(), [['a (2).pdf', 1, false], ['a.pdf', 3, true], ['b.pdf', 1, true]]);
+  assert.deepEqual(files.map((f) => [f.name, f.scans]).sort(), [['a (2).pdf', 1], ['a.pdf', 3], ['b.pdf', 1]]);
   assert.equal(again.get(other.id).file.name, 'a (2).pdf');
+  assert.deepEqual(again.list().scans.map((scan) => scan.name).sort(), ['a (2).pdf', 'a.pdf', 'a.pdf', 'a.pdf', 'b.pdf']); // no “-repaired” anymore
   again.close();
   const unchanged = createStore(dir); // starting again changes nothing
   folders.at(-1).store = unchanged; // closed and removed after the tests

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Edit – PDF accessibility checker</title>
+  <title>Check and fix – PDF accessibility checker</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/edit.js"></script>
@@ -12,22 +12,31 @@
 <body class="editing">
   <header>
     <a id="back" href="/files">Files</a>
-    <h1 id="name">Edit</h1>
+    <h1 id="name">Check and fix</h1>
     <p id="status" role="status">Loading…</p>
+    <div id="tools" class="tools" hidden>
+      <details id="versions" class="menu"><summary class="quiet">Versions</summary><div id="version-list"></div></details>
+      <a id="report" class="quiet" href="/history">Report</a>
+      <a id="download" class="quiet" href="/files">Download</a>
+    </div>
   </header>
   <main>
-    <iframe id="editor" title="Darkline, the PDF editor"></iframe>
-    <aside aria-label="Issues and tags">
-      <div id="tabs" class="tabs" role="group" aria-label="Show" hidden>
-        <button type="button" id="show-issues" class="quiet" aria-pressed="true">Issues</button>
-        <button type="button" id="show-tags" class="quiet" aria-pressed="false">Tags</button>
+    <iframe id="editor" title="The PDF, in Darkline"></iframe>
+    <aside aria-label="Check and fix">
+      <div id="main-tabs" class="main-tabs" role="group" aria-label="Show" hidden>
+        <button type="button" data-part="issues" aria-pressed="true">Issues</button>
+        <button type="button" data-part="content" aria-pressed="false">Content</button>
+        <button type="button" data-part="checks" aria-pressed="false">Other checks</button>
       </div>
-      <section id="issues" aria-labelledby="issues-title">
-      <h2 id="issues-title">Issues</h2>
-      <p class="muted">Save in Darkline (Ctrl+S) to scan again. The PDF is saved on this server, not sent to Darkline’s makers. All saves from this visit make one new version; the version you started from stays.</p>
-      <div id="report"></div>
-      </section>
-      <section id="tags" aria-label="Tags" hidden></section>
+      <div class="parts">
+        <section id="issues" aria-label="Issues"></section>
+        <section id="content" aria-label="Content" hidden></section>
+        <section id="checks" aria-label="Other checks" hidden></section>
+      </div>
+      <div id="apply-bar" class="apply" hidden>
+        <button type="button" id="apply" class="button"></button>
+        <button type="button" id="undo" class="quiet">Undo</button>
+      </div>
     </aside>
   </main>
 </body>

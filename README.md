@@ -38,20 +38,42 @@ The server downloads the file and checks it like an upload. Only public addresse
 
 `/files` is an explorer for all stored PDFs. Make folders, add PDFs (each is scanned straight away), rename, move, search, sort, view and download. Everyone who can sign in shares the same folders; only the admin can delete.
 
-- A file shows its newest repaired version, or else its newest scan. Repairing, correcting and scanning again add versions to the same file, and the result page lists them.
+- Click a file to check and fix it. Every change adds a version to the same file; there are no separate “repaired” copies.
 - A new name goes to all versions. Names are unique in a folder: a second `report.pdf` becomes `report (2).pdf`.
 - PDFs checked on `/check` land in the top folder. Files that can't be checked, such as protected PDFs, aren't stored.
 - Only empty folders can be deleted. Deleting a file also deletes all its versions and results.
 - Scans from before the explorer are turned into files once, when this version starts for the first time.
 
-## Editing in Darkline
+## Checking and fixing
 
-[Darkline](https://github.com/anomalyco/darkline) is a free PDF editor (MIT or Apache 2.0) that runs in the browser. Click a file in the explorer, or **Edit in Darkline** on its result page, to open the current version with the issues next to it. The badge in the **Result** column opens the scan result.
+Click a file, or **Open and fix** on a result, to open its workspace: the PDF in Darkline, and next to it three tabs. Nothing is changed until you choose it.
 
-- **Save** (Ctrl+S) sends the PDF back to the checker, which scans it and updates the issues. All saves of one visit make one new version; the version you started from stays.
-- **Show on page** in an opened issue scrolls Darkline to the place and puts a frame around it. The places are those of the last save. Issues about the whole file, such as a missing title, have no place.
-- The **Tags** tab shows what everything on the page is, with its name on the page itself; click a name to choose it. There you set headings, paragraphs, list items, image descriptions and header rows of tables, and tag untagged content or mark it as decoration. **Fix** in an issue leads to the right tag. **Apply** first saves what you changed in Darkline, then changes the tags, scans, and opens the PDF again at the same page. A file is repaired automatically before its tags can be changed.
-- The reading order, joining texts, table headers per cell, links, contrast and languages are in Review and fix.
+**Issues** is what veraPDF found, in red and sorted by what to do: solved by the automatic fixes, fix here, or fix in the source document. An opened issue lists its places. **Page** shows a place, **Fix** leads to the right item. The red marks on the page are the places you have to look at.
+
+**Fix automatically** makes a new version with safe fixes:
+
+- A title and language if they are missing, descriptions for links, tab order, correctly built list items and corrected settings. Documents of 5 pages or more without an outline (bookmarks) get one from their headings. A missing title comes from the file name and a missing language from the text, so check those.
+- Only a PDF **without tags** also gets tags, from [OpenDataLoader Accessure](https://github.com/opendataloader-project/opendataloader-pdf-accessure). It detects headings, lists, tables and images, and makes mistakes. PDFs that already have tags skip this step, because it would replace good tables and image descriptions with guesses.
+- Image descriptions aren't made up, and the PDF doesn't get a claim to be PDF/UA. Add that only after a person has checked it.
+
+**Content** is what is in the PDF. Every item starts with its tag, in a menu where you change it. Grey is ordinary; an item only has a red label if veraPDF reported something about it.
+
+- **This page**: everything in reading order, with the same names on the page itself; click one to choose it. Change text into a heading, paragraph, list item, image or decoration, join texts, and read items earlier or later
+- **Not tagged**: say what each piece is, split or join pieces, or mark them as decoration, also all at once
+- **Headings**, **Images**, **Tables** and **Lists** in the whole document: levels and bookmarks, descriptions, header cells by row, column or single cell. An image can become text, and a table or list that isn't one can become paragraphs
+
+**Other checks** is what veraPDF doesn't check: title and language, links, contrast (WCAG 1.4.3, with a suggested colour that is shown on the page, and a calculator), texts in other languages, and a checklist of 19 points that a person has to judge. Picking a colour from the page works in Chrome and Edge. The answers of the checklist are saved straight away and included in the JSON report.
+
+- **Apply** saves your changes in Darkline first, applies all choices together, scans, and opens the PDF again at the same page.
+- **Save** in Darkline (Ctrl+S) also scans. Everything changed by hand in one visit makes one version.
+- **Versions** lists all versions. Open an older one to look at it, or to make it the current one again.
+- The workspace can't build tables, change which cells are merged or edit form fields; use the source document or another PDF editor for that.
+- Protected PDFs can't be changed, a digital signature isn't valid anymore after a change, and a scan without text needs text recognition (OCR) first. Automatic fixes run one at a time and take from a few seconds to a few minutes.
+
+### Darkline
+
+[Darkline](https://github.com/anomalyco/darkline) is a free PDF editor (MIT or Apache 2.0) that runs in the browser.
+
 - Exports and copies under another name go to your own computer.
 - Editing can damage tags, which is why every save is scanned. veraPDF's result counts, not Darkline's own accessibility check, which is smaller.
 - PDFs stay on your server and in your browser: the page isn't allowed to contact other sites. Darkline's text recognition downloads its models from its makers, so that doesn't work here.
@@ -64,35 +86,6 @@ Every completed check is saved with its file name, date, full result and the PDF
 
 The history is an SQLite database plus a folder with PDFs, both in the Docker volume `scans`. It survives updates and `docker compose down`, but `docker compose down -v` deletes it.
 
-## Repairing
-
-**Try to repair** makes a repaired copy, scans it and shows the scores before and after. The original always stays. You can switch between both versions in the viewer, download the repaired one, and scan any stored PDF again, also against another standard.
-
-- Every PDF gets safe fixes: a title and language if they are missing, descriptions for links, tab order, correctly built list items and corrected settings. Documents of 5 pages or more without an outline (bookmarks) get one from their headings. A missing title comes from the file name and a missing language from the text, so check those.
-- Only a PDF **without tags** also gets tags, from [OpenDataLoader Accessure](https://github.com/opendataloader-project/opendataloader-pdf-accessure). It detects headings, lists, tables and images, and makes mistakes. PDFs that already have tags skip this step, because it would replace good tables and image descriptions with guesses.
-- Image descriptions aren't made up: images without one stay listed as an issue.
-- A repaired PDF doesn't claim to be PDF/UA. Add that only after a person has checked it.
-
-**Review and fix**, on a repaired PDF, shows the page next to what still needs a person:
-
-- **Images**: write a description, or mark as decoration
-- **Headings**: change levels, turn paragraphs into headings and the other way round, and make the outline
-- **Lists**: turn wrong lists into paragraphs, and paragraphs that look like a list into one
-- **Tables**: say whether the first row or column holds the headers, or choose per cell for tables with several header rows or merged cells
-- **Links**: improve the descriptions, change where a link goes, remove links, and make new ones from words on the page. Addresses in the text that aren't links yet are suggested. Web addresses aren't visited, so dead links aren't found
-- **Contrast**: all text with too little contrast (WCAG 1.4.3), grouped by colour. A new colour is suggested, shown on the page and used in all places at once. There is also a calculator that picks colours from the page, for icons and charts
-- **Language**: mark texts, or a few words, in another language than the document. Dutch, English, German and French are recognised
-- **Tagged content**: everything a screen reader reads, in reading order; change what a text is and move it earlier or later, with its place and number shown on the page
-- **Untagged content**: say what each piece is (decoration, paragraph, heading, list item or image), split or join pieces, and move them in the reading order. Decoration can be marked all at once
-- **Title and language**, and advice for issues that can't be solved here, such as fonts
-- **WCAG checklist**: 19 points that a person has to judge, each with a result and a note. The answers are saved with the scan straight away, taken along to new versions, and included in the JSON report
-
-Saving makes a new version and scans it. It can't build tables, change which cells are merged, rewrite text on the page or edit form fields; use the source document or a PDF editor for that.
-
-A PDF that passes all checks has **Check WCAG in a copy** instead of **Try to repair**, which opens the same screen.
-
-Protected PDFs are refused, a digital signature isn't valid in the repaired copy, and a scan without text needs text recognition (OCR) first. Repairs run one at a time and take from a few seconds to a few minutes.
-
 ## Standards
 
 - **PDF/UA-1**: the default, suitable for most PDFs.
@@ -100,9 +93,9 @@ Protected PDFs are refused, a digital signature isn't valid in the repaired copy
 
 The result also shows what the PDF says about itself: its version, whether it has tags, and which standard it claims to follow. Many PDFs claim none. If another standard suits the file better, the result says so. This needs the repair container.
 
-**Try to repair** and **Review and fix** work for all of these. They keep the PDF's version, so they can't turn an older PDF into a PDF/UA-2 file.
+Fixing works for all of these. It keeps the PDF's version, so it can't turn an older PDF into a PDF/UA-2 file.
 
-The scan checks PDF/UA, not WCAG. A file that passes still needs a person to check that alternative text is meaningful, the reading order is logical and contrast is sufficient. **Review and fix** helps with that, but it can't prove that a file meets WCAG.
+The scan checks PDF/UA, not WCAG. A file that passes still needs a person to check that alternative text is meaningful, the reading order is logical and contrast is sufficient. **Content** and **Other checks** help with that, but they can't prove that a file meets WCAG.
 
 ## How it works
 
@@ -111,7 +104,8 @@ The scan checks PDF/UA, not WCAG. A file that passes still needs a person to che
 - `lib/report.js` turns veraPDF's report into the format the page uses. `lib/guidance.js` holds the plain-language titles, fixes and explanations, for the results and for `/help`.
 - `lib/download.js` downloads PDFs from web addresses and blocks internal ones.
 - `lib/store.js` saves the scan history and the PDFs. `lib/files.js` holds the folders and files of the explorer. `lib/wcag.js` holds the points of the WCAG checklist.
-- `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the automatic fixes, `review.py` the corrections by a person, `colours.py` the contrast, `phrases.py` the links and words in another language, `server.py` receives the files. Checking keeps working without it.
+- `repair/` is a separate container with Python and Java that repairs PDFs. `repair.py` holds the automatic fixes, `review.py` the corrections by a person, `places.py` where issues are on the page, `colours.py` the contrast, `phrases.py` the links and words in another language, `server.py` receives the files. Checking keeps working without it.
+- `public/edit.js` is the workspace: `issues.js`, `content.js` and `wcag.js` are its tabs, and `model.js` holds the choices that aren't applied yet.
 - `darkline/` holds the editor; `lib/darkline.js` gives its files to people who are signed in.
 - `verapdf/validator.xml` overrides veraPDF's settings. The image's default lists only one location per failed rule; this lists up to 500.
 
